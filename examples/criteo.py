@@ -77,15 +77,16 @@ def main():
     p.add_argument("--slots", type=int, default=1 << 26)
     p.add_argument("--dim", type=int, default=16)
     p.add_argument("--batch", type=int, default=16384)
-    p.add_argument("--lr", type=float, default=0.01, help="of the table, per sample")
+    p.add_argument("--lr", type=float, default=0.003, help="of the table, per sample")
     p.add_argument("--part", type=float, default=1.0, help="train on this share of the 6 days, the latest")
+    p.add_argument("--seed", type=int, default=0)
     p.add_argument("--modulo", action="store_true", help="the usual id %% rows instead of hash embeddings")
     a = p.parse_args()
 
     data = prepare(a.path)
     end = len(data[0]) * 6 // 7
     start = int(end * (1 - a.part))
-    torch.manual_seed(0)
+    torch.manual_seed(a.seed)
     device = torch.accelerator.current_accelerator()
     kind = ModuloEmbeddingBag if a.modulo else tpurec.HashEmbeddingBag
     model = DLRM(kind(a.slots, a.dim, a.lr * a.batch, device), device)
@@ -113,7 +114,8 @@ def main():
     speed = (step - first - 20) * a.batch / (time.perf_counter() - t)
     saved = saved and saved.result()
     score, logloss = evaluate(model, data, end, len(data[0]), a.batch, device)
-    print(f"{kind.__name__}, {a.slots:,} rows, lr {a.lr}: test AUC {score:.5f}, logloss {logloss:.5f}, {speed:,.0f} samples/s, "
+    print(f"{kind.__name__}, {a.slots:,} rows, lr {a.lr}, seed {a.seed}: "
+          f"test AUC {score:.5f}, logloss {logloss:.5f}, {speed:,.0f} samples/s, "
           f"{int((model.table.seen >= 0).sum()):,} rows used", flush=True)
 
 
