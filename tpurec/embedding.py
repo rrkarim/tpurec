@@ -1,4 +1,7 @@
 """HashEmbeddingBag: torch.nn.EmbeddingBag for ids of any size, without collisions, on TPU SparseCores."""
+import functools
+from itertools import groupby
+
 import torch
 from jax import Array
 from torch import nn
@@ -7,12 +10,12 @@ from torch_tpu._internal import pallas
 from . import kernels
 
 
-def _find(keys: Array, seen: Array, vecs: Array, hi: Array, lo: Array, now: Array, dim: int) -> tuple[Array, Array, Array, Array]:
-    return tuple(kernels.find(keys, seen, vecs, hi, lo, now, dim))
+def _find(keys: Array, seen: Array, vecs: Array, ids: Array, now: Array, dim: int) -> tuple[Array, Array, Array, Array]:
+    return tuple(kernels.find(keys, seen, vecs, ids[1::2], ids[::2], now, dim))  # ids: the low and high halves of each int64
 
 
-def _peek(keys: Array, seen: Array, hi: Array, lo: Array) -> Array:
-    return kernels.peek(keys, seen, hi, lo)
+def _peek(keys: Array, seen: Array, ids: Array) -> Array:
+    return kernels.peek(keys, seen, ids[1::2], ids[::2])
 
 
 def _lookup(vecs: Array, slot: Array, dim: int) -> Array:
@@ -48,41 +51,51 @@ class HashEmbeddingBag(nn.Module):
         self.register_buffer("vecs", torch.zeros(slots * dim, device=device), persistent=False)
 
     def forward(self, features: list[torch.Tensor]) -> list[torch.Tensor]:
-        padded = [_pad(x, f) for f, x in enumerate(features)]
+        padded = [_pad(x) for x in features]
         flat = torch.cat([x.flatten() for x in padded])
-        flat = nn.functional.pad(flat, (0, -len(flat) % kernels.SCAN), value=-1)
-        slot = self.slots(flat)
+        slot = self.slots(torch.where(flat < 0, -1, flat | _tags(tuple(x.numel() for x in padded))))
 
-        parts = slot.split([x.numel() for x in padded] + [len(flat) - sum(x.numel() for x in padded)])
-        sums = torch.cat([lookup(self.vecs, s.view(x.shape).contiguous(), self.dim) for s, x in zip(parts, padded)])
+        shapes = [(sum(len(x) for x in g), k) for k, g in groupby(padded, lambda x: x.shape[1])]  # one lookup per run of equal k
+        parts = slot.split([n * k for n, k in shapes])
+        sums = torch.cat([lookup(self.vecs, s.reshape(n, k), self.dim) for s, (n, k) in zip(parts, shapes)])
         if self.training and torch.is_grad_enabled():
             sums = sums.detach().requires_grad_()
-            sums.register_hook(lambda grad: self._train(slot, padded, grad))
-        out = [s[:len(x)] for s, x in zip(sums.split([len(x) for x in padded]), features)]
-        if self.mode == "mean":
-            out = [s / (x >= 0).sum(1, keepdim=True).clamp(min=1).to(s.device) for s, x in zip(out, features)]
-        return out
+            sums.register_hook(lambda grad: self._train(slot, tuple(shapes), grad))
+        if self.mode == "mean" and any(k > 1 for _, k in shapes):
+            count = torch.cat([(x >= 0).sum(1) for x in padded]).clamp(min=1)
+            sums = sums / count[:, None].float().to(sums.device, non_blocking=True)
+        return [s[:len(x)] for s, x in zip(sums.split([len(x) for x in padded]), features)]
 
     def slots(self, ids):
         """The slot of each tagged id; in training, new ids get one."""
-        lo, hi = (x.contiguous().to(self.keys.device) for x in ids.view(torch.int32).view(-1, 2).unbind(1))  # halves of the int64
+        # non_blocking: a plain copy waits for everything queued on the TPU, not just for itself
+        ids = ids.view(torch.int32).to(self.keys.device, non_blocking=True)
         if not self.training:
-            return peek(self.keys, self.seen, hi, lo)
+            return peek(self.keys, self.seen, ids)
         self.step += 1
-        now = torch.tensor(self.step, dtype=torch.int32).to(self.keys.device)
-        self.keys, self.seen, self.vecs, slot = find(self.keys, self.seen, self.vecs, hi, lo, now, self.dim)
+        now = torch.tensor(self.step, dtype=torch.int32).to(self.keys.device, non_blocking=True)
+        self.keys, self.seen, self.vecs, slot = find(self.keys, self.seen, self.vecs, ids, now, self.dim)
         return slot
 
     @torch.no_grad()
-    def _train(self, slot, padded, grad):
-        rows = sum(len(x) for x in padded)
-        bag = torch.arange(rows, dtype=torch.int32).repeat_interleave(torch.cat([torch.full((len(x),), x.shape[1]) for x in padded]))
-        bag = nn.functional.pad(bag, (0, len(slot) - len(bag))).to(grad.device)
-        self.vecs = update(self.vecs, slot, bag, -self.lr * grad, self.dim)
+    def _train(self, slot, shapes, grad):
+        self.vecs = update(self.vecs, slot, _bags(shapes, grad.device), -self.lr * grad, self.dim)
 
 
-def _pad(ids, feature):
-    """Tags ids with their feature; pads to a multiple of 128 rows and a power of two of ids per row."""
+@functools.lru_cache(8)
+def _bags(shapes, device):
+    """The bag each id belongs to."""
+    rows = torch.arange(sum(n for n, _ in shapes), dtype=torch.int32)
+    return rows.repeat_interleave(torch.cat([torch.full((n,), k) for n, k in shapes])).to(device)
+
+
+@functools.lru_cache(8)
+def _tags(sizes):
+    """The feature each id belongs to, in its top byte."""
+    return (torch.arange(len(sizes)) << 56).repeat_interleave(torch.tensor(sizes))
+
+
+def _pad(ids):
+    """Pads to a multiple of 128 rows and a power of two of ids per row."""
     rows, k = ids.shape
-    ids = torch.where(ids < 0, -1, ids | feature << 56)
     return nn.functional.pad(ids, (0, (1 << (k - 1).bit_length()) - k, 0, -rows % kernels.W), value=-1)

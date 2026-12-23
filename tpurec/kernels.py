@@ -14,7 +14,8 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 from jax.experimental.pallas import tpu_sc as plsc
 
-L, WAYS, W, SCAN, TILES = 8, 16, 128, 1024, 32  # v6e lanes, slots per bucket, ids per block (insert: SCAN), tiles per chip
+L, WAYS, W, TILES = 8, 16, 128, 32  # v6e lanes, slots per bucket, ids per block, tiles per chip
+AT = 26  # insert sorts tile << AT | place in the batch, so a batch holds at most 2^26 ids
 i32, f32 = jnp.int32, jnp.float32
 
 
@@ -65,50 +66,30 @@ def probe(keys, seen, hi, lo, b1, b2, now, refresh=True):
     return seen[...], out[...]
 
 
-def absent(slot, *cols):
-    """Packs the entries whose slot is -1, in order: -> (how many, their index, their value in each of cols)."""
-    N, gone = len(slot), (slot < 0).reshape(-1, W).sum(1, dtype=i32)
-    first = jnp.broadcast_to((jnp.cumsum(gone) - gone)[:, None], (N // W, L)).astype(i32)
-    cols = (jnp.arange(N, dtype=i32), *cols)
-    outs = [jax.new_ref(jnp.full(N, -1, i32)) for _ in cols]
-
-    @kernel(((W,), i32))
-    def run(s_h, f_h, *refs):
-        *hbm, to = refs
-
-        def body(sv, fv, *vals):
-            at = fv[0, pl.ds(0, L)]
-            for i in range(0, W, L):
-                gone = sv[pl.ds(i, L)] < 0
-                to[pl.ds(i, L)] = jnp.where(gone, at + plsc.cumsum(gone.astype(i32)) - 1, -1)
-                at = at + plsc.all_reduce_population_count(gone)
-            for v, o in zip(vals, hbm[len(cols):]):
-                pltpu.sync_copy(v, o.at[plsc.Indices(to, ignored_value=-1)])
-        blocks(N // W, body, [(s_h, W), (f_h, 1, L), *[(c, W) for c in hbm[:len(cols)]]], [])
-    run(slot, first, *cols, *outs)
-    return gone.sum(), *[o[...] for o in outs]
-
-
 def insert(keys, seen, vecs, slot, hi, lo, b1, b2, now, dim):
     """Gives each id without a slot one, with a zero vector. Each tile does the ids it owns, in order, L at a time."""
-    n, *new = absent(slot, hi, lo, b1, b2)
-    refs = [jax.new_ref(x) for x in (keys.reshape(-1, 2 * WAYS), seen.reshape(-1, WAYS), vecs.reshape(-1, dim), slot)]
+    N, last = len(slot), jnp.iinfo(i32).max
     shift = (keys.size // (2 * WAYS) // TILES).bit_length() - 1
-    conf = jnp.stack([jnp.full(L, now, i32), jnp.full(L, -(-n // SCAN), i32)])
+    todo = jnp.sort(jnp.where((slot < 0) & (hi >= 0), (b1 >> shift) << AT | jnp.arange(N, dtype=i32), last))  # by tile, then place
+    start = jnp.searchsorted(todo, jnp.arange(TILES, dtype=i32) << AT, method="compare_all").astype(i32)
+    end = jnp.append(start[1:], (todo < last).sum(dtype=i32))
+    conf = jnp.stack([start, end, jnp.full(TILES, now, i32)] + [start] * (L - 3), 1)
+    refs = [jax.new_ref(x) for x in (keys.reshape(-1, 2 * WAYS), seen.reshape(-1, WAYS), vecs.reshape(-1, dim), slot)]
 
-    @kernel(*[((SCAN,), i32)] * 5, *[((SCAN + L,), i32)] * 5, ((2, L), i32), ((2 * L,), i32), ((L,), i32), ((L,), i32),
+    @kernel(*[((W,), i32)] * 6, ((1, L), i32), ((2 * L,), i32), ((L,), i32), ((L,), i32),
             ((2 * L, 2 * WAYS), i32), ((2 * L, WAYS), i32), ((L, dim), f32))
-    def run(i_h, hi_h, lo_h, b1_h, b2_h, c_h, k_h, s_h, v_h, o_h, *vm):
-        chunk, own, (conf, rows, got, fresh, kb, sb, zero) = vm[:5], vm[5:10], vm[10:]
+    def run(todo_h, hi_h, lo_h, b1_h, b2_h, c_h, k_h, s_h, v_h, o_h, *vm):
+        own, at, (conf, rows, got, fresh, kb, sb, zero) = vm[:5], vm[5], vm[6:]
         me, lane = jax.lax.axis_index("c") * 16 + jax.lax.axis_index("s"), jnp.arange(L)
-        pltpu.sync_copy(c_h, conf)
+        pltpu.sync_copy(c_h.at[pl.ds(me, 1)], conf)
+        start, end, now = [conf[0, pl.ds(0, L)][x] for x in range(3)]
         for r in range(L):
             for c in range(0, dim, L):
                 zero[r, pl.ds(c, L)] = jnp.zeros((L,), f32)
         skip = lambda x: plsc.Indices(x, ignored_value=-1)  # noqa: E731
 
         def place(j, h, lw, p, q):
-            t, half = conf[0, pl.ds(0, L)], (pl.ds(0, L), pl.ds(L, L))
+            half = pl.ds(0, L), pl.ds(L, L)
             here = jnp.full((L,), -1, i32)                        # an earlier copy of this id in the batch
             for r, b in ((j, p), (L + j, q)):
                 for s in (0, L):
@@ -121,7 +102,7 @@ def insert(keys, seen, vecs, slot, hi, lo, b1, b2, now, dim):
             oldest, b = jnp.minimum(*old), jnp.where(second, q, p)
             f = [plsc.all_reduce_ffs(jnp.where(second, y, x) == oldest) for x, y in zip(*age)]
             way = jnp.where(f[0] < L, f[0], L + f[1])
-            new = (here[0] < 0) & (oldest < t[0])
+            new = (here[0] < 0) & (oldest < now)
             slot = jnp.where(new, b * WAYS + way, here)
             got[...] = jnp.where(lane == j, slot, got[...])
 
@@ -137,27 +118,24 @@ def insert(keys, seen, vecs, slot, hi, lo, b1, b2, now, dim):
                             x = pl.ds(s, L)
                             kb[r, x] = jnp.where(lane + s == way, h, jnp.where(lane + s == WAYS + way, lw, kb[r, x]))
                         for s in range(0, WAYS, L):
-                            sb[r, pl.ds(s, L)] = jnp.where(lane + s == way, t, sb[r, pl.ds(s, L)])
+                            sb[r, pl.ds(s, L)] = jnp.where(lane + s == way, now, sb[r, pl.ds(s, L)])
 
-        @pl.loop(0, conf[1, pl.ds(0, L)][0])
+        @pl.loop(0, (end - start + W - 1) // W)
         def _(c):
-            for src, dst in zip((i_h, hi_h, lo_h, b1_h, b2_h), chunk):
-                pltpu.sync_copy(src.at[pl.ds(c * SCAN, SCAN)], dst)
+            for i in range(0, W, L):
+                x = start + c * W + i + lane
+                at[pl.ds(i, L)] = jnp.where(x < end, x, -1)
+            pltpu.sync_copy(todo_h.at[skip(at)], own[0])
+            for i in range(0, W, L):
+                w = pl.ds(i, L)
+                own[0][w] = jnp.where(at[w] < 0, -1, own[0][w] & ((1 << AT) - 1))
+            for src, dst in zip((hi_h, lo_h, b1_h, b2_h), own[1:]):
+                pltpu.sync_copy(src.at[skip(own[0])], dst)
 
-            def pick(i, n):  # this tile's ids, packed
-                w = pl.ds(i * L, L)
-                mine = (chunk[3][w] >> shift == me) & (chunk[3][w] >= 0)
-                for src, dst in zip(chunk, own):
-                    plsc.store_compressed(dst.at[pl.ds(n, L)], src[w], mask=mine)
-                return n + plsc.all_reduce_population_count(mine)[0]
-            n = jax.lax.fori_loop(0, SCAN // L, pick, jnp.int32(0))
-            for x in own:
-                x[pl.ds(n, L)] = jnp.full((L,), -1, i32)
-
-            @pl.loop(0, (n + L - 1) // L)
+            @pl.loop(0, (jnp.minimum(end - start - c * W, W) + L - 1) // L)
             def _(g):
                 ids, hv, lv, p, q = (x[pl.ds(g * L, L)] for x in own)
-                rows[pl.ds(0, L)], rows[pl.ds(L, L)] = p, q
+                rows[pl.ds(0, L)], rows[pl.ds(L, L)] = jnp.where(ids < 0, -1, p), jnp.where(ids < 0, -1, q)
                 got[...], fresh[...] = jnp.full((L,), -1, i32), jnp.full((L,), -1, i32)
                 pltpu.sync_copy(k_h.at[skip(rows)], kb)
                 pltpu.sync_copy(s_h.at[skip(rows)], sb)
@@ -168,7 +146,7 @@ def insert(keys, seen, vecs, slot, hi, lo, b1, b2, now, dim):
                 pltpu.sync_copy(zero, v_h.at[skip(fresh)])
                 pltpu.sync_copy(got, o_h.at[plsc.Indices(own[0].at[pl.ds(g * L, L)], ignored_value=-1)])
                 pltpu.sync_copy(kb.at[pl.ds(0, 1)], k_h.at[pl.ds(p[0], 1)])  # a plain copy waits for the scatters above
-    run(*new, conf, *refs)
+    run(todo, hi, lo, b1, b2, conf, *refs)
     return [r[...].reshape(-1) for r in refs]
 
 
@@ -249,7 +227,7 @@ def find(keys, seen, vecs, hi, lo, now, dim):
     """-> (keys, seen, vecs, slot of each id). New ids get a slot; -1: padding, or both buckets are in use this step."""
     b1, b2 = buckets(hi, lo, seen.size // WAYS)
     seen, slot = probe(keys, seen, hi, lo, b1, b2, now)  # refreshes the hits first, so ids in use stay
-    return jax.lax.cond(((slot < 0) & (hi >= 0)).any(), lambda a: insert(*a, hi, lo, b1, b2, now, dim), list, [keys, seen, vecs, slot])
+    return insert(keys, seen, vecs, slot, hi, lo, b1, b2, now, dim)
 
 
 def peek(keys, seen, hi, lo):

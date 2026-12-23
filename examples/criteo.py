@@ -23,7 +23,7 @@ class ModuloEmbeddingBag(tpurec.HashEmbeddingBag):
 
     def slots(self, ids):
         mixed = (ids ^ (ids >> 32)) * 0x9E3779B97F4A7C1
-        return torch.where(ids < 0, -1, (mixed ^ (mixed >> 29)) % len(self.seen)).int().to(self.keys.device)
+        return torch.where(ids < 0, -1, (mixed ^ (mixed >> 29)) % len(self.seen)).int().to(self.keys.device, non_blocking=True)
 
 
 def prepare(path):
@@ -97,7 +97,8 @@ def main():
 
     first, t, saved = step, time.perf_counter(), None
     for dense, ids, clicks in batches(data, start + step * a.batch, end, a.batch):
-        loss = nn.functional.binary_cross_entropy_with_logits(model(dense.to(device), ids), clicks.to(device))
+        loss = nn.functional.binary_cross_entropy_with_logits(model(dense.to(device, non_blocking=True), ids),
+                                                                    clicks.to(device, non_blocking=True))
         adam.zero_grad()
         loss.backward()
         adam.step()
