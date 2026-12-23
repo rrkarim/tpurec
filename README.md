@@ -27,6 +27,21 @@ Needs a TPU v6e and [TorchTPU](https://github.com/google-pytorch/torch_tpu).
 python examples/dlrm.py
 ```
 
+## Save and load
+
+```python
+done = tpurec.save("gs://bucket/run/1000", model, optimizer, step=1000)  # returns once the TPU is free
+done.result()                                                             # wait for the files
+step = tpurec.load(tpurec.latest("gs://bucket/run"), model, optimizer)["step"]
+```
+
+Tables go as raw 64 MB chunks, many at once, to a folder or a bucket. An unfinished save is never picked up.
+
+## Criteo
+
+`examples/criteo.py` trains a DLRM on the Criteo Kaggle logs (45.8M ads), tests on the last day, and resumes
+from its checkpoints. `--modulo` runs the same model with the usual `id % rows` for comparison.
+
 ## How it works
 
 | Step | Runs on | What it does |
@@ -47,6 +62,6 @@ One v6e chip, plain SGD for the table, ids below 2^56.
 ## Test
 
 ```bash
-pytest tests/test_compile.py   # no TPU needed
-pytest                         # on a TPU
+pytest tests/test_compile.py tests/test_checkpoint.py   # no TPU needed
+pytest                                                  # on a TPU
 ```
