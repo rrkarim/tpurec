@@ -58,7 +58,8 @@ def main():
     adam = torch.optim.Adam(model.parameters(), lr=1e-3)       # the dense layers; the table updates itself
     t = time.perf_counter()
     for step, (dense, ids, clicks) in zip(range(1, a.steps + 1), batches(a.batch, a.ids)):
-        loss = nn.functional.binary_cross_entropy_with_logits(model(dense.to(device), ids), clicks.to(device))
+        loss = nn.functional.binary_cross_entropy_with_logits(model(dense.to(device, non_blocking=True), ids),
+                                                                    clicks.to(device, non_blocking=True))
         adam.zero_grad()
         loss.backward()
         adam.step()
