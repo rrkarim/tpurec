@@ -20,11 +20,11 @@ def mlp(*sizes):
 
 
 class DLRM(nn.Module):
-    def __init__(self, slots, dim, lr, device):
+    def __init__(self, table, device):
         super().__init__()
-        self.table = HashEmbeddingBag(slots, dim, lr, device)
-        self.bottom = mlp(DENSE, 256, dim).to(device)
-        self.top = mlp(dim + (SPARSE + 1) ** 2, 512, 256, 1).to(device)
+        self.table = table
+        self.bottom = mlp(DENSE, 512, 256, 64, table.dim).to(device)
+        self.top = mlp(table.dim + (SPARSE + 1) ** 2, 512, 256, 1).to(device)
 
     def forward(self, dense, ids):
         d = self.bottom(dense)
@@ -54,7 +54,7 @@ def main():
 
     torch.manual_seed(0)
     device = torch.accelerator.current_accelerator()
-    model = DLRM(a.slots, a.dim, lr=0.05 * a.batch, device=device)
+    model = DLRM(HashEmbeddingBag(a.slots, a.dim, lr=0.05 * a.batch, device=device), device)
     adam = torch.optim.Adam(model.parameters(), lr=1e-3)       # the dense layers; the table updates itself
     t = time.perf_counter()
     for step, (dense, ids, clicks) in zip(range(1, a.steps + 1), batches(a.batch, a.ids)):

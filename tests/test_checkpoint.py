@@ -1,0 +1,34 @@
+"""Save and load, on the CPU: needs no TPU."""
+import pytest
+import torch
+from torch import nn
+
+import tpurec
+
+
+def model(slots=1 << 12):
+    m = nn.ModuleDict({"table": tpurec.HashEmbeddingBag(slots, 8, 0.1, device="cpu"), "top": nn.Linear(8, 1)})
+    return m, torch.optim.Adam(m.parameters())
+
+
+def test_everything_comes_back(tmp_path):
+    a, adam = model()
+    a["top"](torch.randn(4, 8)).sum().backward()
+    adam.step()
+    t = a["table"]
+    t.keys, t.seen, t.vecs, t.step = torch.randint(-1, 99, t.keys.shape, dtype=torch.int32), t.seen + 5, torch.randn(t.vecs.shape), 7
+    assert tpurec.latest(tmp_path) is None
+    for step in (9, 10):
+        tpurec.save(tmp_path / str(step), a, adam, epoch=step).result()
+    b, adam2 = model()
+    assert tpurec.load(tpurec.latest(tmp_path), b, adam2) == {"epoch": 10}
+    for part in ("keys", "seen", "vecs"):
+        assert getattr(b["table"], part).equal(getattr(t, part))
+    assert b["table"].step == 7 and b["top"].weight.equal(a["top"].weight)
+    assert adam2.state_dict()["state"][0]["exp_avg"].equal(adam.state_dict()["state"][0]["exp_avg"])
+
+
+def test_wrong_size_is_refused(tmp_path):
+    tpurec.save(tmp_path, *model()).result()
+    with pytest.raises(ValueError, match="the checkpoint has"):
+        tpurec.load(tmp_path, *model(1 << 13))

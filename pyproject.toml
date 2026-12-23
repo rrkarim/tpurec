@@ -16,10 +16,12 @@ dependencies = [
     "jax==0.12.1",        # the kernels are written in Pallas; 0.12.2 needs a newer libtpu
     "jaxlib==0.12.1",
     "libtpu==0.0.55",
+    "tensorstore>=0.1.80",
 ]
 
 [dependency-groups]
 dev = ["pytest>=9", "ruff"]
+examples = ["polars"]
 
 [tool.ruff]
 line-length = 140
