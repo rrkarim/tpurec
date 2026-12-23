@@ -31,8 +31,8 @@ def blocks(n, fn, ins, outs):
                         core_axis_name=("c", "s"), dimension_semantics=(pltpu.PARALLEL,))(*[x[0] for x in ins + outs])
 
 
-def probe(keys, seen, hi, lo, b1, b2, now):
-    """-> (seen with every hit set to now, slot of each id: -1 if absent)."""
+def probe(keys, seen, hi, lo, b1, b2, now, refresh=True):
+    """-> (seen with every hit set to now, slot of each id: -1 if absent). refresh=False only reads."""
     out, seen = jax.new_ref(jnp.zeros(len(hi), i32)), jax.new_ref(seen)
 
     @kernel(((W, 2 * WAYS), i32), ((W, 2 * WAYS), i32), *[((W,), i32)] * 3)
@@ -52,6 +52,8 @@ def probe(keys, seen, hi, lo, b1, b2, now):
                             at = plsc.all_reduce_ffs((k[i + j, pl.ds(s, L)] == hv[w][j]) & (k[i + j, pl.ds(WAYS + s, L)] == lv[w][j]))
                             slot = jnp.where((jnp.arange(L) == j) & (at < L) & (b[w] >= 0), b[w] * WAYS + s + at, slot)
                 ov[w] = slot
+            if not refresh:
+                return
             # refresh last-seen only where it is old: a popular id is then written about once, not thousands of times
             pltpu.sync_copy(s_h.at[plsc.Indices(ov, ignored_value=-1)], was)
             for i in range(0, W, L):
@@ -248,6 +250,11 @@ def find(keys, seen, vecs, hi, lo, now, dim):
     b1, b2 = buckets(hi, lo, seen.size // WAYS)
     seen, slot = probe(keys, seen, hi, lo, b1, b2, now)  # refreshes the hits first, so ids in use stay
     return jax.lax.cond(((slot < 0) & (hi >= 0)).any(), lambda a: insert(*a, hi, lo, b1, b2, now, dim), list, [keys, seen, vecs, slot])
+
+
+def peek(keys, seen, hi, lo):
+    """-> slot of each id, -1 if absent. Changes nothing."""
+    return probe(keys, seen, hi, lo, *buckets(hi, lo, seen.size // WAYS), 0, refresh=False)[1]
 
 
 def update(vecs, slot, bag, step, dim):
