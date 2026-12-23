@@ -11,8 +11,9 @@ license = "Apache-2.0"
 license-files = ["LICENSE"]
 requires-python = ">=3.11"
 dependencies = [
-    "torch_tpu>=0.3.0",
-    "jax==0.12.1",     # the kernels are written in Pallas; 0.12.2 needs a newer libtpu
+    "torch>=2.11,<2.16",  # torch_tpu 0.3.0 does not load with 2.16
+    "torch_tpu==0.3.0",
+    "jax==0.12.1",        # the kernels are written in Pallas; 0.12.2 needs a newer libtpu
     "jaxlib==0.12.1",
     "libtpu==0.0.55",
 ]
