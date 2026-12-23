@@ -1,6 +1,6 @@
 """Train a DLRM on the Criteo Kaggle click logs: 45.8M ads over 7 days; the last day is the test set.
+train.txt: from the Kaggle Display Advertising Challenge.
 
-    curl -L https://go.criteo.net/criteo-research-kaggle-display-advertising-challenge-dataset.tar.gz | tar xz
     python examples/criteo.py train.txt --checkpoints gs://bucket/criteo     # run again to resume
 """
 import argparse
@@ -31,9 +31,9 @@ def prepare(path):
     names = [f"{path}.{x}.npy" for x in ("clicks", "dense", "ids")]
     if not all(map(os.path.exists, names)):
         import polars as pl
-        t = pl.read_csv(path, separator="\t", has_header=False)
+        t = pl.read_csv(path, separator="\t", has_header=False, infer_schema=False)
         c = t.columns
-        dense = t.select(pl.col(c[1:DENSE + 1]).fill_null(0).clip(0).cast(pl.Float32).log1p())
+        dense = t.select(pl.col(c[1:DENSE + 1]).cast(pl.Float32).fill_null(0).clip(0).log1p())
         ids = t.select(pl.col(c[DENSE + 1:]).str.to_integer(base=16, dtype=pl.Int64).fill_null(-1) + 1).cast(pl.UInt32)
         for name, x in zip(names, (t[c[0]].cast(pl.Float32), dense, ids)):
             np.save(name, x.to_numpy())
