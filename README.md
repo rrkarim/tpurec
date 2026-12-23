@@ -42,6 +42,18 @@ Tables go as raw 64 MB chunks, many at once, to a folder or a bucket. An unfinis
 `examples/criteo.py` trains a DLRM on the Criteo Kaggle logs (45.8M ads), tests on the last day, and resumes
 from its checkpoints. `--modulo` runs the same model with the usual `id % rows` for comparison.
 
+One pass on one v6e chip, dim 16, batch 16,384, table learning rate 0.003 (0.01 is unstable). The data has 29.6M different ids:
+
+| rows | seed | tpurec AUC | `id % rows` AUC | tpurec samples/s | `id % rows` samples/s |
+|---|---|---|---|---|---|
+| 67M | 0 | 0.80475 | 0.80463 | 282k | 369k |
+| 67M | 1 | 0.80504 | 0.80501 | 284k | 349k |
+| 1M | 0 | 0.80219 | 0.80394 | 312k | 343k |
+
+With room for every id the two tie. With far too few rows, sharing a row beats dropping the least recently used id.
+
+A 10.2 GB table (134M rows) saves to a bucket in 14.4 s, with the TPU stalled for 4.5 s, and loads in 11.3 s.
+
 ## How it works
 
 | Step | Runs on | What it does |
