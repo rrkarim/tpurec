@@ -10,6 +10,7 @@ from torch.utils._pytree import tree_map
 from .embedding import HashEmbeddingBag
 
 CHUNK = 1 << 24  # numbers per chunk
+PIECE = 1 << 28  # numbers per copy off the TPU: 1 GB
 CONTEXT = ts.Context({"file_io_concurrency": {"limit": 64}, "gcs_request_concurrency": {"limit": 64}})
 POOL = ThreadPoolExecutor()
 
@@ -36,10 +37,12 @@ def save(path, model, optimizer=None, **extra) -> Future:
     for name, table in _tables(model).items():
         steps[name] = table.step
         for part in ("keys", "seen", "vecs"):
-            x = getattr(table, part).cpu().numpy()
-            store = _store(path, f"{name}.{part}", create=True, delete_existing=True, dtype=x.dtype, shape=x.shape,
+            x = getattr(table, part)
+            store = _store(path, f"{name}.{part}", create=True, delete_existing=True, dtype=str(x.dtype)[6:], shape=x.shape,
                            chunk_layout=ts.ChunkLayout(chunk_shape=[min(CHUNK, len(x))]))
-            writes.append(store.write(x, can_reference_source_data_indefinitely=True))
+            for i, piece in enumerate(x.split(PIECE)):
+                at = i * PIECE
+                writes.append(store[at:at + len(piece)].write(piece.cpu().numpy(), can_reference_source_data_indefinitely=True))
     state = dict(model=model.state_dict(), optimizer=optimizer and optimizer.state_dict(), steps=steps, extra=extra)
     torch.save(tree_map(lambda x: x.cpu() if isinstance(x, torch.Tensor) else x, state), small := io.BytesIO())
 
