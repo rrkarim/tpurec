@@ -85,9 +85,9 @@ class HashEmbeddingBag(nn.Module):
         # non_blocking: a plain copy waits for everything queued on the TPU, not just for itself
         ids = ids.to(self.keys.device, non_blocking=True)
         runs = tuple((sum(n for n, _ in g), k) for k, g in groupby(shapes, lambda x: x[1]))  # one lookup per run of equal k
-        bag, vecs, back = _bags(runs, ids.device), self.vecs, None
+        bag, back = _bags(runs, ids.device), None
         if self.chips == 1:
-            slot = self.slots(ids)
+            slot, vecs = self.slots(ids), self.vecs  # in this order: find donates the old vecs
         else:
             vecs, slot, *back = self.fetch(ids, bag)
         parts = slot.split([n * k for n, k in runs])
