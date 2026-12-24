@@ -22,7 +22,7 @@ def room(n, chips):
 
 
 def swap(x):
-    """x [chips * room, ...]: part i goes to chip i, and part i of the result came from chip i."""
+    """x [chips * room]: part i goes to chip i, and part i of the result came from chip i. Flat: XLA re-lays out narrow arrays."""
     return jax.lax.all_to_all(x, "chip", 0, 0, tiled=True)
 
 
@@ -46,20 +46,20 @@ def fetch(keys: Array, seen: Array, vecs: Array, ids: Array, bag: Array, now: Ar
     """-> keys, seen, vecs; rows, row: the batch's vectors and which one each id has; slot, at, by: for push."""
     hi, lo, row, at, by = route(ids, bag, jax.lax.axis_size("chip"))
     keys, seen, vecs, slot = kernels.find(keys, seen, vecs, swap(hi), swap(lo), now[0], dim)
-    rows = swap(kernels.lookup(vecs, slot[:, None], dim))
-    return keys, seen, vecs, rows.reshape(-1), row, slot, at, by
+    return keys, seen, vecs, swap(kernels.lookup(vecs, slot[:, None], dim).reshape(-1)), row, slot, at, by
 
 
 def peek(keys: Array, seen: Array, vecs: Array, ids: Array, bag: Array, dim: int) -> tuple[Array, ...]:
     """-> rows, row. Changes nothing."""
     hi, lo, row, *_ = route(ids, bag, jax.lax.axis_size("chip"))
-    return swap(kernels.lookup(vecs, kernels.peek(keys, seen, swap(hi), swap(lo))[:, None], dim)).reshape(-1), row
+    slot = kernels.peek(keys, seen, swap(hi), swap(lo))
+    return swap(kernels.lookup(vecs, slot[:, None], dim).reshape(-1)), row
 
 
 def push(vecs: Array, slot: Array, at: Array, by: Array, step: Array, dim: int) -> Array:
     """Adds step[bag] to the vector of every id of the batch."""
-    rows = kernels.add(jnp.zeros(len(slot) * dim), at, by, step, dim).reshape(-1, dim)
-    return kernels.update(vecs, slot, jnp.arange(len(slot), dtype=i32), swap(rows), dim)
+    rows = swap(kernels.add(jnp.zeros(len(slot) * dim), at, by, step, dim))
+    return kernels.update(vecs, slot, jnp.arange(len(slot), dtype=i32), rows.reshape(-1, dim), dim)
 
 
 def over(mesh, fn):

@@ -31,6 +31,16 @@ Needs a TPU v6e and [TorchTPU](https://github.com/google-pytorch/torch_tpu).
 python examples/dlrm.py
 ```
 
+On 4 chips, one process each:
+
+```bash
+eval $(python -m torch.tpu.distributed | sed 's/^/export /')
+torchrun --nproc_per_node=4 examples/dlrm.py
+```
+
+After `torch.distributed.init_process_group("tpu_dist")` the slots of a table are spread over all chips, and every chip
+can use every id. Each chip passes its own part of the batch. Average the dense gradients yourself, as the example does.
+
 ## Save and load
 
 ```python
@@ -69,6 +79,9 @@ A 10.2 GB table (134M rows) saves to a bucket in 14.4 s, with the TPU stalled fo
 | `lookup` | SparseCores | Reads the rows and sums them per sample |
 | `update` | SparseCores | Adds the gradients of equal ids together and writes each row once |
 
+With several chips, [`sharding.py`](tpurec/sharding.py) sends each different id once to the chip that owns it, picked by
+hash. That chip runs `find` and `lookup` and sends the vectors back. Gradients take the same way to `update`.
+
 Keys, last-used times and vectors all live in HBM. Each of the chip's 32 SparseCore tiles writes only
 its own part of the table, so inserts need no atomics. The kernels are in
 [`kernels.py`](tpurec/kernels.py), written in JAX Pallas and registered as PyTorch ops.
@@ -76,11 +89,13 @@ The idea follows Meta's [MPZCH](https://arxiv.org/abs/2602.17050).
 
 ## Limits
 
-One v6e chip, plain SGD for the table, ids below 2^56.
+TPU v6e, plain SGD for the table, ids below 2^56. The number of chips is a power of two, and a checkpoint loads on as many
+chips as saved it.
 
 ## Test
 
 ```bash
 pytest tests/test_compile.py tests/test_checkpoint.py   # no TPU needed
 pytest                                                  # on a TPU
+torchrun --nproc_per_node=4 -m pytest tests/test_table.py   # on 4 chips
 ```
