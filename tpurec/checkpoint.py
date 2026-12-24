@@ -1,13 +1,15 @@
 """Fast checkpoints: every table as raw 64 MB chunks, many at once, to a folder or a gs:// bucket."""
 import io
 import os
+from collections import Counter
 from concurrent.futures import Future, ThreadPoolExecutor
 
 import tensorstore as ts
 import torch
+import torch.distributed as dist
 from torch.utils._pytree import tree_map
 
-from .embedding import HashEmbeddingBag
+from .embedding import HashEmbeddingBag, chips
 
 CHUNK = 1 << 24  # numbers per chunk
 PIECE = 1 << 28  # numbers per copy off the TPU: 1 GB
@@ -27,13 +29,18 @@ def _files(path):
     return ts.KvStore.open(_url(path), context=CONTEXT).result()
 
 
+def _mine(path):
+    """This chip's part of a checkpoint. Load it on as many chips as saved it."""
+    return f"{path}/{dist.get_rank()}-of-{chips()}" if chips() > 1 else path
+
+
 def _tables(model):
     return {name or "table": m for name, m in model.named_modules() if isinstance(m, HashEmbeddingBag)}
 
 
 def save(path, model, optimizer=None, **extra) -> Future:
     """Saves the model, its tables and the optimizer. Returns once the TPU is free; .result() waits for the files."""
-    writes, steps = [], {}
+    path, writes, steps = _mine(path), [], {}
     for name, table in _tables(model).items():
         steps[name] = table.step
         for part in ("keys", "seen", "vecs"):
@@ -55,6 +62,7 @@ def save(path, model, optimizer=None, **extra) -> Future:
 
 def load(path, model, optimizer=None) -> dict:
     """Restores what save() wrote, into a model of the same shape. Returns the extra values given to save()."""
+    path = _mine(path)
     state = torch.load(io.BytesIO(_files(path).read("state.pt").result().value), weights_only=True)
     for name, table in _tables(model).items():
         table.step, dev = state["steps"][name], table.keys.device
@@ -74,5 +82,6 @@ def load(path, model, optimizer=None) -> dict:
 
 def latest(folder) -> str | None:
     """The newest finished checkpoint among folder/<step>, or None."""
-    steps = [int(k.split(b"/")[0]) for k in _files(folder).list().result() if k.endswith(b"/state.pt")]
+    parts = Counter(int(k.split(b"/")[0]) for k in _files(folder).list().result() if k.endswith(b"/state.pt"))
+    steps = [step for step, n in parts.items() if n >= chips()]
     return f"{str(folder).rstrip('/')}/{max(steps)}" if steps else None

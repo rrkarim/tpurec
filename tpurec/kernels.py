@@ -209,16 +209,30 @@ def add(vecs, slot, bag, step, dim):
     return add(vecs, left, jnp.arange(len(left), dtype=i32) % (N // W), rest[...], dim)
 
 
+def scatter(out, at, x):
+    """out[at[i]] = x[i] for every i, in any order (at -1: skip)."""
+    ref = jax.new_ref(out)
+
+    @kernel()
+    def run(at_h, x_h, out_h):
+        blocks(len(at) // W, lambda a, v: pltpu.sync_copy(v, out_h.at[plsc.Indices(a, ignored_value=-1)]), [(at_h, W), (x_h, W)], [])
+    run(at, x, ref)
+    return ref[...]
+
+
+def mix(hi, lo, seed):
+    """A 32-bit hash of each id."""
+    x = lo.astype(jnp.uint32) ^ jnp.uint32(seed)
+    for y in (hi.astype(jnp.uint32), 0):
+        x = (x ^ (x >> 16)) * jnp.uint32(0x85EBCA6B)
+        x = (x ^ (x >> 13)) * jnp.uint32(0xC2B2AE35)
+        x = (x ^ (x >> 16)) + y
+    return x
+
+
 def buckets(hi, lo, n):
     """Two buckets out of n, both in one tile's slice."""
-    def mix(seed):
-        x = lo.astype(jnp.uint32) ^ seed
-        for y in (hi.astype(jnp.uint32), 0):
-            x = (x ^ (x >> 16)) * jnp.uint32(0x85EBCA6B)
-            x = (x ^ (x >> 13)) * jnp.uint32(0xC2B2AE35)
-            x = (x ^ (x >> 16)) + y
-        return x
-    a, b, per_tile = mix(jnp.uint32(0x9E3779B9)), mix(jnp.uint32(0x7F4A7C15)), n // TILES
+    a, b, per_tile = mix(hi, lo, 0x9E3779B9), mix(hi, lo, 0x7F4A7C15), n // TILES
     tile = (a >> 27) * per_tile
     return [jnp.where(hi < 0, -1, (tile + (x & (per_tile - 1))).astype(i32)) for x in (a, b)]
 

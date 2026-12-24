@@ -1,17 +1,17 @@
-"""Compiles the kernels for a v6e chip. Needs libtpu but no TPU, so it runs in CI."""
+"""Compiles the kernels for one v6e chip and for four. Needs libtpu but no TPU, so it runs in CI."""
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
 from jax.experimental import topologies
 
-from tpurec import kernels
+from tpurec import kernels, sharding
 
 SLOTS, DIM, IDS, BAGS = 1 << 20, 16, 8192, 1024
 i32, f32 = jnp.int32, jnp.float32
 
 
-@pytest.fixture(scope="module")
+@pytest.fixture
 def tpu():
     device = topologies.get_topology_desc(topology_name="v6e:1x1", platform="tpu").devices[0]
     sharding = jax.sharding.SingleDeviceSharding(device)
@@ -34,3 +34,17 @@ def test_update(tpu):
     fn = jax.jit(lambda *a: kernels.update(*a, DIM), donate_argnums=0)
     used = fn.lower(tpu(f32, SLOTS * DIM), tpu(i32, IDS), tpu(i32, IDS), tpu(f32, BAGS, DIM)).compile().memory_analysis()
     assert used.temp_size_in_bytes < 16e6
+
+
+def test_sharded():
+    mesh = jax.sharding.Mesh(np.array(topologies.get_topology_desc(topology_name="v6e:2x2", platform="tpu").devices), ("chip",))
+    sharding_ = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec("chip"))
+    part = lambda dtype, n, *shape: jax.ShapeDtypeStruct((4 * n, *shape), dtype, sharding=sharding_)  # noqa: E731
+    keys, seen, vecs, batch = part(i32, 2 * SLOTS), part(i32, SLOTS), part(f32, SLOTS * DIM), part(i32, IDS)
+    sent = part(i32, 4 * sharding.room(IDS, 4))
+    for fn, args, donated in ((sharding.fetch, (keys, seen, vecs, part(i32, 2 * IDS), batch, part(i32, 1)), (0, 1, 2)),
+                              (sharding.peek, (keys, seen, vecs, part(i32, 2 * IDS), batch), ()),
+                              (sharding.push, (vecs, sent, batch, batch, part(f32, IDS, DIM)), (0,))):
+        run = sharding.over(mesh, fn)
+        used = jax.jit(lambda *a, run=run: run(*a, DIM), donate_argnums=donated).lower(*args).compile().memory_analysis()
+        assert used.temp_size_in_bytes < 16e6

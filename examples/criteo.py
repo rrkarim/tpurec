@@ -2,8 +2,10 @@
 train.txt: from the Kaggle Display Advertising Challenge.
 
     python examples/criteo.py train.txt --checkpoints gs://bucket/criteo     # run again to resume
+    torchrun --nproc_per_node=4 examples/criteo.py train.txt                 # on 4 chips, see dlrm.py
 """
 import argparse
+import fcntl
 import os
 import time
 from collections import deque
@@ -11,8 +13,9 @@ from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 import torch
+import torch.distributed as dist
 import torch_tpu  # noqa: F401  registers the "tpu" device
-from dlrm import DENSE, DLRM
+from dlrm import DENSE, DLRM, average_grads, start
 from torch import nn
 
 import tpurec
@@ -43,8 +46,8 @@ def prepare(path):
     return [np.load(name, mmap_mode="r") for name in names]
 
 
-def batches(data, start, stop, size, table, device):
-    """Batches of rows start..stop in time order, read ahead by threads.
+def batches(data, first, stop, size, table, device):
+    """This chip's part of rows first..stop in time order, read ahead by threads.
 
     Only the caller's thread uses the TPU: TorchTPU can merge ops of different threads into a new program, and compile it.
     """
@@ -56,10 +59,11 @@ def batches(data, start, stop, size, table, device):
         dense, ids, clicks = batch.result()
         return dense.to(device, non_blocking=True), ids, clicks.to(device, non_blocking=True)
 
+    chip, chips = (dist.get_rank(), dist.get_world_size()) if dist.is_initialized() else (0, 1)
     with ThreadPoolExecutor(4) as pool:
         ahead = deque()
-        for i in range(start, stop - size + 1, size):
-            ahead.append(pool.submit(read, i))
+        for i in range(first, stop - chips * size + 1, chips * size):
+            ahead.append(pool.submit(read, i + chip * size))
             if len(ahead) == 8:
                 yield send(ahead.popleft())
         yield from map(send, ahead)
@@ -72,12 +76,20 @@ def auc(scores, clicks):
     return (ranks[clicks > 0].sum() - pos * (pos + 1) / 2) / (pos * (len(clicks) - pos))
 
 
+def gather(x, chips):
+    """x of all chips, on the host."""
+    if chips > 1:
+        dist.all_gather(parts := [torch.empty_like(x) for _ in range(chips)], x)
+        x = torch.cat(parts)
+    return x.cpu()
+
+
 @torch.no_grad()
-def evaluate(model, data, start, stop, size, device):
+def evaluate(model, data, first, stop, size, device, chips):
     model.eval()
-    out = [(model(dense, ids), clicks) for dense, ids, clicks in batches(data, start, stop, size, model.table, device)]
+    out = [(model(dense, ids), clicks) for dense, ids, clicks in batches(data, first, stop, size, model.table, device)]
     model.train()
-    scores, clicks = torch.cat([s.cpu() for s, _ in out]), torch.cat([c.cpu() for _, c in out])
+    scores, clicks = (gather(torch.cat(x), chips) for x in zip(*out))
     return auc(scores.numpy(), clicks.numpy()), nn.functional.binary_cross_entropy_with_logits(scores, clicks).item()
 
 
@@ -88,18 +100,22 @@ def main():
     p.add_argument("--save-every", type=int, default=1000, help="steps")
     p.add_argument("--slots", type=int, default=1 << 26)
     p.add_argument("--dim", type=int, default=16)
-    p.add_argument("--batch", type=int, default=16384)
+    p.add_argument("--batch", type=int, default=16384, help="per chip")
     p.add_argument("--lr", type=float, default=0.003, help="of the table, per sample")
     p.add_argument("--part", type=float, default=1.0, help="train on this share of the 6 days, the latest")
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--modulo", action="store_true", help="the usual id %% rows instead of hash embeddings")
     a = p.parse_args()
 
-    data = prepare(a.path)
+    chip, chips, device = start()
+    if a.modulo and chips > 1:
+        p.error("--modulo runs on one chip")
+    with open(f"{a.path}.lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)  # one process prepares, the others wait
+        data = prepare(a.path)
     end = len(data[0]) * 6 // 7
-    start = int(end * (1 - a.part))
+    begin = int(end * (1 - a.part))
     torch.manual_seed(a.seed)
-    device = torch.accelerator.current_accelerator()
     kind = ModuloEmbeddingBag if a.modulo else tpurec.HashEmbeddingBag
     model = DLRM(kind(a.slots, a.dim, a.lr * a.batch, device), device)
     adam, step = torch.optim.Adam(model.parameters(), lr=1e-3), 0
@@ -108,10 +124,11 @@ def main():
         print(f"resumed at step {step}", flush=True)
 
     first, t, saved = step, time.perf_counter(), None
-    for dense, ids, clicks in batches(data, start + step * a.batch, end, a.batch, model.table, device):
+    for dense, ids, clicks in batches(data, begin + step * chips * a.batch, end, a.batch, model.table, device):
         loss = nn.functional.binary_cross_entropy_with_logits(model(dense, ids), clicks)
         adam.zero_grad()
         loss.backward()
+        average_grads(model, chips)
         adam.step()
         step += 1
         if step == first + 20:  # the first steps compile
@@ -119,18 +136,19 @@ def main():
             t = time.perf_counter()
         if step % 100 == 0:
             value = loss.item()  # waits for the TPU: batches it hasn't reached yet take up its memory
-            if step % 500 == 0:
+            if step % 500 == 0 and chip == 0:
                 print(f"step {step}: loss {value:.4f}", flush=True)
         if a.checkpoints and step % a.save_every == 0:
             saved = saved and saved.result()  # one save at a time
             saved = tpurec.save(f"{a.checkpoints}/{step}", model, adam, step=step)
     loss.item()
-    speed = (step - first - 20) * a.batch / (time.perf_counter() - t)
+    speed = (step - first - 20) * chips * a.batch / (time.perf_counter() - t)
     saved = saved and saved.result()
-    score, logloss = evaluate(model, data, end, len(data[0]), a.batch, device)
-    print(f"{kind.__name__}, {a.slots:,} rows, lr {a.lr}, seed {a.seed}: "
-          f"test AUC {score:.5f}, logloss {logloss:.5f}, {speed:,.0f} samples/s, "
-          f"{int((model.table.seen >= 0).sum()):,} rows used", flush=True)
+    score, logloss = evaluate(model, data, end, len(data[0]), a.batch, device, chips)
+    used = int(gather((model.table.seen >= 0).sum()[None], chips).sum())
+    if chip == 0:
+        print(f"{kind.__name__}, {chips} chips, {a.slots:,} rows, lr {a.lr}, seed {a.seed}: "
+              f"test AUC {score:.5f}, logloss {logloss:.5f}, {speed:,.0f} samples/s, {used:,} rows used", flush=True)
 
 
 if __name__ == "__main__":

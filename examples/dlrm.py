@@ -1,11 +1,14 @@
 """Train a small DLRM on random click data with hashed embeddings on SparseCore.
 
-    python examples/dlrm.py            # on a TPU v6e
+    python examples/dlrm.py                             # on a TPU v6e
+    torchrun --nproc_per_node=4 examples/dlrm.py        # on 4 chips, after: eval $(python -m torch.tpu.distributed | sed 's/^/export /')
 """
 import argparse
+import os
 import time
 
 import torch
+import torch.distributed as dist
 import torch_tpu  # noqa: F401  registers the "tpu" device
 from torch import nn
 
@@ -37,6 +40,24 @@ class DLRM(nn.Module):
         return self.top(torch.cat([d, pairs], 1)).squeeze(1)
 
 
+def start():
+    """-> this chip's number, how many there are, its device."""
+    if "RANK" in os.environ:  # set by torchrun
+        dist.init_process_group(backend="tpu_dist")
+        return dist.get_rank(), dist.get_world_size(), torch.device("tpu")
+    return 0, 1, torch.accelerator.current_accelerator()
+
+
+def average_grads(model, chips):
+    """Makes the dense gradients the same on all chips. The table does its own."""
+    if chips > 1:
+        params = list(model.parameters())
+        grads = torch.cat([p.grad.flatten() for p in params])
+        dist.all_reduce(grads)
+        for p, g in zip(params, (grads / chips).split([p.numel() for p in params])):
+            p.grad = g.view_as(p)
+
+
 def batches(batch, ids_per_feature):
     """Random ids, a few of them very popular; clicks depend on a hidden value of each id."""
     while True:
@@ -56,18 +77,20 @@ def main():
     p.add_argument("--ids", type=float, default=1e5, help="distinct ids per feature")
     a = p.parse_args()
 
-    torch.manual_seed(0)
-    device = torch.accelerator.current_accelerator()
+    chip, chips, device = start()
+    torch.manual_seed(0)  # the same model on every chip
     model = DLRM(HashEmbeddingBag(a.slots, a.dim, lr=0.05 * a.batch, device=device), device)
     adam = torch.optim.Adam(model.parameters(), lr=1e-3)       # the dense layers; the table updates itself
+    torch.manual_seed(chip)  # different data
     t = time.perf_counter()
     for step, (dense, ids, clicks) in zip(range(1, a.steps + 1), batches(a.batch, a.ids)):
         loss = nn.functional.binary_cross_entropy_with_logits(model(dense.to(device, non_blocking=True), ids),
                                                                     clicks.to(device, non_blocking=True))
         adam.zero_grad()
         loss.backward()
+        average_grads(model, chips)
         adam.step()
-        if step % 50 == 0:
+        if step % 50 == 0 and chip == 0:
             print(f"step {step}: loss {loss.item():.4f}, {1e3 * (time.perf_counter() - t) / 50:.1f} ms/step", flush=True)
             t = time.perf_counter()
 
