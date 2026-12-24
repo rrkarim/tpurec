@@ -25,10 +25,14 @@ class DLRM(nn.Module):
         self.table = table
         self.bottom = mlp(DENSE, 512, 256, 64, table.dim).to(device)
         self.top = mlp(table.dim + (SPARSE + 1) ** 2, 512, 256, 1).to(device)
+        self.compiled = torch.compile(self.mix, backend="tpu")  # one TPU program instead of many small ones
 
     def forward(self, dense, ids):
+        return self.compiled(dense, self.table(ids))
+
+    def mix(self, dense, vecs):
         d = self.bottom(dense)
-        x = torch.stack([d, *self.table(ids)], 1)              # [batch, 1 + SPARSE, dim]
+        x = torch.cat([d[None], vecs]).transpose(0, 1)         # [batch, 1 + SPARSE, dim]
         pairs = torch.bmm(x, x.transpose(1, 2)).flatten(1)     # every pair's dot product
         return self.top(torch.cat([d, pairs], 1)).squeeze(1)
 
