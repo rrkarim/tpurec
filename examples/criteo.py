@@ -5,9 +5,9 @@ train.txt: from the Kaggle Display Advertising Challenge.
 """
 import argparse
 import os
-import queue
-import threading
 import time
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 import torch
@@ -21,9 +21,12 @@ import tpurec
 class ModuloEmbeddingBag(tpurec.HashEmbeddingBag):
     """The usual way, for comparison: row = hash(id) % rows, so different ids can share a row."""
 
-    def slots(self, ids):
+    def encode(self, ids):
         mixed = (ids ^ (ids >> 32)) * 0x9E3779B97F4A7C1
-        return torch.where(ids < 0, -1, (mixed ^ (mixed >> 29)) % len(self.seen)).int().to(self.keys.device, non_blocking=True)
+        return torch.where(ids < 0, -1, (mixed ^ (mixed >> 29)) % len(self.seen)).int()
+
+    def slots(self, rows):
+        return rows
 
 
 def prepare(path):
@@ -40,17 +43,26 @@ def prepare(path):
     return [np.load(name, mmap_mode="r") for name in names]
 
 
-def batches(data, start, stop, size):
-    """Batches of rows start..stop in time order, read ahead by a thread."""
-    ready = queue.Queue(8)
+def batches(data, start, stop, size, table, device):
+    """Batches of rows start..stop in time order, read ahead by threads.
 
-    def read():
+    Only the caller's thread uses the TPU: TorchTPU can merge ops of different threads into a new program, and compile it.
+    """
+    def read(i):
+        clicks, dense, ids = (torch.from_numpy(np.array(x[i:i + size])) for x in data)
+        return dense, table.pack(list((ids.long() - 1).unsqueeze(2).unbind(1))), clicks
+
+    def send(batch):
+        dense, ids, clicks = batch.result()
+        return dense.to(device, non_blocking=True), ids, clicks.to(device, non_blocking=True)
+
+    with ThreadPoolExecutor(4) as pool:
+        ahead = deque()
         for i in range(start, stop - size + 1, size):
-            clicks, dense, ids = (torch.from_numpy(np.array(x[i:i + size])) for x in data)
-            ready.put((dense, list((ids.long() - 1).unsqueeze(2).unbind(1)), clicks))
-        ready.put(None)
-    threading.Thread(target=read, daemon=True).start()
-    return iter(ready.get, None)
+            ahead.append(pool.submit(read, i))
+            if len(ahead) == 8:
+                yield send(ahead.popleft())
+        yield from map(send, ahead)
 
 
 def auc(scores, clicks):
@@ -63,9 +75,9 @@ def auc(scores, clicks):
 @torch.no_grad()
 def evaluate(model, data, start, stop, size, device):
     model.eval()
-    out = [(model(dense.to(device), ids), clicks) for dense, ids, clicks in batches(data, start, stop, size)]
+    out = [(model(dense, ids), clicks) for dense, ids, clicks in batches(data, start, stop, size, model.table, device)]
     model.train()
-    scores, clicks = torch.cat([s.cpu() for s, _ in out]), torch.cat([c for _, c in out])
+    scores, clicks = torch.cat([s.cpu() for s, _ in out]), torch.cat([c.cpu() for _, c in out])
     return auc(scores.numpy(), clicks.numpy()), nn.functional.binary_cross_entropy_with_logits(scores, clicks).item()
 
 
@@ -96,9 +108,8 @@ def main():
         print(f"resumed at step {step}", flush=True)
 
     first, t, saved = step, time.perf_counter(), None
-    for dense, ids, clicks in batches(data, start + step * a.batch, end, a.batch):
-        loss = nn.functional.binary_cross_entropy_with_logits(model(dense.to(device, non_blocking=True), ids),
-                                                                    clicks.to(device, non_blocking=True))
+    for dense, ids, clicks in batches(data, start + step * a.batch, end, a.batch, model.table, device):
+        loss = nn.functional.binary_cross_entropy_with_logits(model(dense, ids), clicks)
         adam.zero_grad()
         loss.backward()
         adam.step()
@@ -106,8 +117,10 @@ def main():
         if step == first + 20:  # the first steps compile
             loss.item()
             t = time.perf_counter()
-        if step % 500 == 0:
-            print(f"step {step}: loss {loss.item():.4f}", flush=True)
+        if step % 100 == 0:
+            value = loss.item()  # waits for the TPU: batches it hasn't reached yet take up its memory
+            if step % 500 == 0:
+                print(f"step {step}: loss {value:.4f}", flush=True)
         if a.checkpoints and step % a.save_every == 0:
             saved = saved and saved.result()  # one save at a time
             saved = tpurec.save(f"{a.checkpoints}/{step}", model, adam, step=step)

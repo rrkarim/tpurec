@@ -1,6 +1,7 @@
 """HashEmbeddingBag: torch.nn.EmbeddingBag for ids of any size, without collisions, on TPU SparseCores."""
 import functools
 from itertools import groupby
+from typing import NamedTuple
 
 import torch
 from jax import Array
@@ -33,8 +34,16 @@ lookup = pallas.jax_op("tpurec::lookup", _lookup)
 update = pallas.jax_op("tpurec::update", _update, donate_argnums=(0,))
 
 
+class Packed(NamedTuple):
+    """A batch of ids, ready to copy to the TPU."""
+    ids: torch.Tensor
+    shapes: list
+    batch: int
+    count: torch.Tensor | None
+
+
 class HashEmbeddingBag(nn.Module):
-    """One table for all features. forward: a list of id tensors [batch, ids per sample] -> a list of [batch, dim].
+    """One table for all features. forward: a list of id tensors [batch, ids per sample] -> [features, batch, dim].
 
     ids: int64 on the host, 0 <= id < 2^56, -1 for padding. New ids are added as they come; when their two
     buckets are full, the least recently used id is dropped. The table trains itself with SGD during backward().
@@ -50,26 +59,35 @@ class HashEmbeddingBag(nn.Module):
         self.register_buffer("seen", torch.full((slots,), -1, dtype=torch.int32, device=device), persistent=False)
         self.register_buffer("vecs", torch.zeros(slots * dim, device=device), persistent=False)
 
-    def forward(self, features: list[torch.Tensor]) -> list[torch.Tensor]:
+    def pack(self, features: list[torch.Tensor]) -> Packed:
+        """The host's share of forward. Loader threads can do it ahead of time: it doesn't touch the TPU."""
         padded = [_pad(x) for x in features]
         flat = torch.cat([x.flatten() for x in padded])
-        slot = self.slots(torch.where(flat < 0, -1, flat | _tags(tuple(x.numel() for x in padded))))
+        ids = self.encode(torch.where(flat < 0, -1, flat | _tags(tuple(x.numel() for x in padded))))
+        count = None
+        if self.mode == "mean" and any(x.shape[1] > 1 for x in padded):
+            count = torch.cat([(x >= 0).sum(1) for x in padded]).clamp(min=1)[:, None].float()
+        return Packed(ids, [x.shape for x in padded], len(features[0]), count)
 
-        shapes = [(sum(len(x) for x in g), k) for k, g in groupby(padded, lambda x: x.shape[1])]  # one lookup per run of equal k
-        parts = slot.split([n * k for n, k in shapes])
-        sums = torch.cat([lookup(self.vecs, s.reshape(n, k), self.dim) for s, (n, k) in zip(parts, shapes)])
+    def forward(self, features: list[torch.Tensor] | Packed) -> torch.Tensor:
+        ids, shapes, batch, count = features if isinstance(features, Packed) else self.pack(features)
+        # non_blocking: a plain copy waits for everything queued on the TPU, not just for itself
+        slot = self.slots(ids.to(self.keys.device, non_blocking=True))
+        runs = tuple((sum(n for n, _ in g), k) for k, g in groupby(shapes, lambda x: x[1]))  # one lookup per run of equal k
+        parts = slot.split([n * k for n, k in runs])
+        sums = torch.cat([lookup(self.vecs, s.reshape(n, k), self.dim) for s, (n, k) in zip(parts, runs)])
         if self.training and torch.is_grad_enabled():
             sums = sums.detach().requires_grad_()
-            sums.register_hook(lambda grad: self._train(slot, tuple(shapes), grad))
-        if self.mode == "mean" and any(k > 1 for _, k in shapes):
-            count = torch.cat([(x >= 0).sum(1) for x in padded]).clamp(min=1)
-            sums = sums / count[:, None].float().to(sums.device, non_blocking=True)
-        return [s[:len(x)] for s, x in zip(sums.split([len(x) for x in padded]), features)]
+            sums.register_hook(lambda grad: self._train(slot, runs, grad))
+        out = sums if count is None else sums / count.to(sums.device, non_blocking=True)
+        return out.view(len(shapes), -1, self.dim)[:, :batch]
+
+    def encode(self, ids):
+        """What the TPU gets for these tagged ids: the two halves of each."""
+        return ids.view(torch.int32)
 
     def slots(self, ids):
-        """The slot of each tagged id; in training, new ids get one."""
-        # non_blocking: a plain copy waits for everything queued on the TPU, not just for itself
-        ids = ids.view(torch.int32).to(self.keys.device, non_blocking=True)
+        """The slot of each id; in training, new ids get one."""
         if not self.training:
             return peek(self.keys, self.seen, ids)
         self.step += 1
@@ -78,15 +96,15 @@ class HashEmbeddingBag(nn.Module):
         return slot
 
     @torch.no_grad()
-    def _train(self, slot, shapes, grad):
-        self.vecs = update(self.vecs, slot, _bags(shapes, grad.device), -self.lr * grad, self.dim)
+    def _train(self, slot, runs, grad):
+        self.vecs = update(self.vecs, slot, _bags(runs, grad.device), -self.lr * grad, self.dim)
 
 
 @functools.lru_cache(8)
-def _bags(shapes, device):
+def _bags(runs, device):
     """The bag each id belongs to."""
-    rows = torch.arange(sum(n for n, _ in shapes), dtype=torch.int32)
-    return rows.repeat_interleave(torch.cat([torch.full((n,), k) for n, k in shapes])).to(device)
+    rows = torch.arange(sum(n for n, _ in runs), dtype=torch.int32)
+    return rows.repeat_interleave(torch.cat([torch.full((n,), k) for n, k in runs])).to(device)
 
 
 @functools.lru_cache(8)

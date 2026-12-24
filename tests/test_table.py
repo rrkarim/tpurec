@@ -25,11 +25,12 @@ find_buckets = pallas.jax_op("tpurec_tests::buckets", _buckets)
 def test_trains_like_a_dict_of_vectors():
     rng, table = np.random.default_rng(0), HashEmbeddingBag(1 << 16, DIM, LR, torch.accelerator.current_accelerator())
     vecs = {}  # (feature, id) -> vector
-    for _ in range(5):
+    for step in range(5):
         ids = [rng.integers(0, 3000, (300, k)) * 1_000_003 for k in (1, 3, 8)]
         ids[1][rng.random(ids[1].shape) < 0.3] = -1  # padding
         ids[2][rng.random(ids[2].shape) < 0.3] = 7   # a very popular id
-        out = table([torch.from_numpy(x) for x in ids])
+        features = [torch.from_numpy(x) for x in ids]
+        out = table(table.pack(features) if step % 2 else features)
         grads = [rng.standard_normal((300, DIM)).astype(np.float32) for _ in ids]
         steps = []
         for f, (x, y, g) in enumerate(zip(ids, out, grads)):
@@ -38,7 +39,7 @@ def test_trains_like_a_dict_of_vectors():
                 want = sum((vecs.get((f, i), np.zeros(DIM)) for i in real), np.zeros(DIM)) / max(len(real), 1)
                 np.testing.assert_allclose(got, want, atol=1e-4)
                 steps += [((f, i), -LR * grad / len(real)) for i in real]
-        torch.autograd.backward(out, [torch.from_numpy(g).to(y.device) for g, y in zip(grads, out)])
+        out.backward(torch.from_numpy(np.stack(grads)).to(out.device))
         for key, step in steps:
             vecs[key] = vecs.get(key, np.zeros(DIM)) + step
 

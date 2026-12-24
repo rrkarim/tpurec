@@ -13,6 +13,10 @@ user, items = table([user_ids, item_ids])   # int64 tensors [batch, ids per samp
 loss(user, items).backward()                # also updates the table (SGD)
 ```
 
+Loader threads can prepare ids ahead of time with `table.pack([user_ids, item_ids])`; pass the result to `table`.
+Use the TPU from one thread only: TorchTPU can merge ops of different threads into new programs, and compiling one
+stops training for up to 18 s.
+
 ## Install
 
 ```bash
@@ -46,14 +50,14 @@ One pass on one v6e chip, dim 16, batch 16,384, table learning rate 0.003 (0.01 
 
 | rows | seed | tpurec AUC | `id % rows` AUC |
 |---|---|---|---|
-| 67M | 0 | 0.80475 | 0.80463 |
-| 67M | 1 | 0.80504 | 0.80501 |
+| 67M | 0 | 0.80469 | 0.80481 |
+| 67M | 1 | 0.80505 | 0.80403 |
+| 67M | 2 | 0.80485 | 0.80489 |
 | 1M | 0 | 0.80219 | 0.80394 |
 
 With room for every id the two tie. With far too few rows, sharing a row beats dropping the least recently used id.
 
-A step of 16,384 samples takes 8.6 ms, against 7.1 ms for `id % rows`. Whole runs at 67M rows, input included, vary: 1.2-1.5M
-samples/s against 1.3-1.8M (three runs each).
+Whole runs at 67M rows, input included, train at 2.5M samples/s (6.6 ms/step), against 3.6M for `id % rows` (4.6 ms/step).
 
 A 10.2 GB table (134M rows) saves to a bucket in 14.4 s, with the TPU stalled for 4.5 s, and loads in 11.3 s.
 
