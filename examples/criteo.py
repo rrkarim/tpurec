@@ -121,7 +121,8 @@ def main():
     adam, step = torch.optim.Adam(model.parameters(), lr=1e-3), 0
     if a.checkpoints and (last := tpurec.latest(a.checkpoints)):
         step = tpurec.load(last, model, adam)["step"]
-        print(f"resumed at step {step}", flush=True)
+        if chip == 0:
+            print(f"resumed at step {step}", flush=True)
 
     first, t, saved = step, time.perf_counter(), None
     for dense, ids, clicks in batches(data, begin + step * chips * a.batch, end, a.batch, model.table, device):
