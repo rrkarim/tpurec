@@ -1,7 +1,7 @@
 """A table spread over many chips: each chip owns the ids whose hash starts with its number.
 
 fetch: ids -> drop repeats -> [all-to-all] -> the owner finds their slots and reads the vectors -> [all-to-all] -> rows
-push:  gradients -> summed per row -> [all-to-all] -> the owner adds them to its table
+push:  gradients -> summed per row -> [all-to-all] -> the owner updates its table
 Every function here runs on all chips at once, on each chip's own part ("chip" is the axis between them).
 """
 import functools
@@ -42,32 +42,32 @@ def route(ids, bag, chips):
     return *send, kernels.scatter(jnp.full(N, -1, i32), place, at), at, by
 
 
-def fetch(keys: Array, seen: Array, vecs: Array, ids: Array, bag: Array, now: Array, dim: int) -> tuple[Array, ...]:
+def fetch(keys: Array, seen: Array, vecs: Array, ids: Array, bag: Array, now: Array, dim: int, width: int) -> tuple[Array, ...]:
     """-> keys, seen, vecs; rows, row: the batch's vectors and which one each id has; slot, at, by: for push."""
     hi, lo, row, at, by = route(ids, bag, jax.lax.axis_size("chip"))
-    keys, seen, vecs, slot = kernels.find(keys, seen, vecs, swap(hi), swap(lo), now[0], dim)
-    return keys, seen, vecs, swap(kernels.lookup(vecs, slot[:, None], dim).reshape(-1)), row, slot, at, by
+    keys, seen, vecs, slot = kernels.find(keys, seen, vecs, swap(hi), swap(lo), now[0], width)
+    return keys, seen, vecs, swap(kernels.lookup(vecs, slot[:, None], dim, width).reshape(-1)), row, slot, at, by
 
 
-def peek(keys: Array, seen: Array, vecs: Array, ids: Array, bag: Array, dim: int) -> tuple[Array, ...]:
+def peek(keys: Array, seen: Array, vecs: Array, ids: Array, bag: Array, dim: int, width: int) -> tuple[Array, ...]:
     """-> rows, row. Changes nothing."""
     hi, lo, row, *_ = route(ids, bag, jax.lax.axis_size("chip"))
     slot = kernels.peek(keys, seen, swap(hi), swap(lo))
-    return swap(kernels.lookup(vecs, slot[:, None], dim).reshape(-1)), row
+    return swap(kernels.lookup(vecs, slot[:, None], dim, width).reshape(-1)), row
 
 
-def push(vecs: Array, slot: Array, at: Array, by: Array, step: Array, dim: int) -> Array:
-    """Adds step[bag] to the vector of every id of the batch."""
-    rows = swap(kernels.add(jnp.zeros(len(slot) * dim), at, by, step, dim))
-    return kernels.update(vecs, slot, jnp.arange(len(slot), dtype=i32), rows.reshape(-1, dim), dim)
+def push(vecs: Array, slot: Array, at: Array, by: Array, grad: Array, rule: Array, dim: int, width: int) -> Array:
+    """kernels.update for the ids of all chips."""
+    rows = swap(kernels.add(jnp.zeros(len(slot) * dim), at, by, grad, dim))
+    return kernels.update(vecs, slot, jnp.arange(len(slot), dtype=i32), rows.reshape(-1, dim), rule, dim, width)
 
 
 def over(mesh, fn):
     """fn, run on every chip's part of the arrays."""
     @functools.wraps(fn)
     def run(*args):
-        P = jax.sharding.PartitionSpec("chip")
-        return jax.shard_map(functools.partial(fn, dim=args[-1]), mesh=mesh, in_specs=P, out_specs=P, check_vma=False)(*args[:-1])
+        P, (*parts, dim, width) = jax.sharding.PartitionSpec("chip"), args
+        return jax.shard_map(functools.partial(fn, dim=dim, width=width), mesh=mesh, in_specs=P, out_specs=P, check_vma=False)(*parts)
     return run
 
 

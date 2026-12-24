@@ -1,6 +1,7 @@
 """The SparseCore kernels: probe, insert, lookup and update a hash table of embeddings in HBM.
 
-Slot i holds one id: keys (int32 hi + lo), seen (step it was last used, -1 = empty) and vecs row i.
+Slot i holds one id: keys (int32 hi + lo), seen (step it was last used, -1 = empty) and vecs row i. A row is
+`width` numbers: the vector (dim), and with Adam its two averages m and v (width = 3 * dim).
 An id has two buckets of 16 slots, both in the slice of one tile. Any tile reads anywhere; only the
 owner writes, so inserts need no atomics. A new id takes an empty slot, or evicts the slot of its
 two buckets that was used longest ago, never one used this step. Arrays are flat: XLA re-lays out
@@ -66,25 +67,25 @@ def probe(keys, seen, hi, lo, b1, b2, now, refresh=True):
     return seen[...], out[...]
 
 
-def insert(keys, seen, vecs, slot, hi, lo, b1, b2, now, dim):
-    """Gives each id without a slot one, with a zero vector. Each tile does the ids it owns, in order, L at a time."""
+def insert(keys, seen, vecs, slot, hi, lo, b1, b2, now, width):
+    """Gives each id without a slot one, with a row of zeros. Each tile does the ids it owns, in order, L at a time."""
     N, last = len(slot), jnp.iinfo(i32).max
     shift = (keys.size // (2 * WAYS) // TILES).bit_length() - 1
     todo = jnp.sort(jnp.where((slot < 0) & (hi >= 0), (b1 >> shift) << AT | jnp.arange(N, dtype=i32), last))  # by tile, then place
     start = jnp.searchsorted(todo, jnp.arange(TILES, dtype=i32) << AT, method="compare_all").astype(i32)
     end = jnp.append(start[1:], (todo < last).sum(dtype=i32))
     conf = jnp.stack([start, end, jnp.full(TILES, now, i32)] + [start] * (L - 3), 1)
-    refs = [jax.new_ref(x) for x in (keys.reshape(-1, 2 * WAYS), seen.reshape(-1, WAYS), vecs.reshape(-1, dim), slot)]
+    refs = [jax.new_ref(x) for x in (keys.reshape(-1, 2 * WAYS), seen.reshape(-1, WAYS), vecs.reshape(-1, width), slot)]
 
     @kernel(*[((W,), i32)] * 6, ((1, L), i32), ((2 * L,), i32), ((L,), i32), ((L,), i32),
-            ((2 * L, 2 * WAYS), i32), ((2 * L, WAYS), i32), ((L, dim), f32))
+            ((2 * L, 2 * WAYS), i32), ((2 * L, WAYS), i32), ((L, width), f32))
     def run(todo_h, hi_h, lo_h, b1_h, b2_h, c_h, k_h, s_h, v_h, o_h, *vm):
         own, at, (conf, rows, got, fresh, kb, sb, zero) = vm[:5], vm[5], vm[6:]
         me, lane = jax.lax.axis_index("c") * 16 + jax.lax.axis_index("s"), jnp.arange(L)
         pltpu.sync_copy(c_h.at[pl.ds(me, 1)], conf)
         start, end, now = [conf[0, pl.ds(0, L)][x] for x in range(3)]
         for r in range(L):
-            for c in range(0, dim, L):
+            for c in range(0, width, L):
                 zero[r, pl.ds(c, L)] = jnp.zeros((L,), f32)
         skip = lambda x: plsc.Indices(x, ignored_value=-1)  # noqa: E731
 
@@ -150,7 +151,7 @@ def insert(keys, seen, vecs, slot, hi, lo, b1, b2, now, dim):
     return [r[...].reshape(-1) for r in refs]
 
 
-def lookup(vecs, slot, dim):
+def lookup(vecs, slot, dim, width):
     """slot [bags, K] -> sum of each bag's vectors [bags, dim]; absent ids (-1) count as zero."""
     R, K = slot.shape
     out = jax.new_ref(jnp.zeros((R, dim), f32))
@@ -169,8 +170,13 @@ def lookup(vecs, slot, dim):
                 for c in range(0, dim, L):
                     ov[r, pl.ds(c, L)] = sum(buf[r * K + k, pl.ds(c, L)] for k in range(K))
         blocks(R * K // W, body, [(i_h, W)], [(o_h, W // K, dim)])
-    run(vecs.reshape(-1, dim), slot.reshape(-1), out)
+    run(vecs.reshape(-1, dim), jnp.where(slot < 0, -1, slot * (width // dim)).reshape(-1), out)  # only the vectors, not m and v
     return out[...]
+
+
+def starts(x):
+    """Where a run of equal values starts."""
+    return jnp.concatenate([jnp.ones(1, bool), x[1:] != x[:-1]])
 
 
 def add(vecs, slot, bag, step, dim):
@@ -179,7 +185,7 @@ def add(vecs, slot, bag, step, dim):
     Each block sums its own runs. A run that began in an earlier block goes to `rest` instead, one
     row per block, added by the next round: so a hot id is shared out, and each row has one writer."""
     N, i = len(slot), jnp.arange(len(slot), dtype=i32)
-    start = jnp.concatenate([jnp.ones(1, bool), slot[1:] != slot[:-1]])
+    start = starts(slot)
     into = jax.lax.cummax(jnp.where(start | (i % W == 0), i, 0)) % W  # where in its block an entry's run is summed
     ref, rest = jax.new_ref(vecs.reshape(-1, dim)), jax.new_ref(jnp.zeros((N // W, dim), f32))
 
@@ -207,6 +213,34 @@ def add(vecs, slot, bag, step, dim):
     pad = -(N // W) % W
     left = jnp.pad(jnp.where(start[::W], -1, slot[::W]), (0, pad), constant_values=-1)
     return add(vecs, left, jnp.arange(len(left), dtype=i32) % (N // W), rest[...], dim)
+
+
+def adam(rows, slot, grad, rule, dim):
+    """One Adam step for row slot[i] with gradient grad[i]. Each slot comes once; the -1s (skip) come last."""
+    ref = jax.new_ref(rows.reshape(-1, 3 * dim))
+
+    @kernel(((L,), f32), ((W, 3 * dim), f32))
+    def run(slot_h, grad_h, rule_h, row_h, rule, buf):
+        pltpu.sync_copy(rule_h, rule)
+
+        def body(at, g):
+            @pl.when(at[pl.ds(0, L)][0] >= 0)
+            def _():
+                pltpu.sync_copy(row_h.at[plsc.Indices(at, ignored_value=-1)], buf)
+
+                @pl.loop(0, W)
+                def _(i):
+                    rate, b1, b2, eps = [rule[pl.ds(0, L)][x] for x in range(4)]
+                    for c in range(0, dim, L):
+                        x, m, v = [pl.ds(c + part * dim, L) for part in range(3)]
+                        y = g[i, x]
+                        buf[i, m] += (1 - b1) * (y - buf[i, m])
+                        buf[i, v] += (1 - b2) * (y * y - buf[i, v])
+                        buf[i, x] -= rate * buf[i, m] / (jnp.sqrt(buf[i, v]) + eps)
+                pltpu.sync_copy(buf, row_h.at[plsc.Indices(at, ignored_value=-1)])
+        blocks(len(slot) // W, body, [(slot_h, W), (grad_h, W, dim)], [])
+    run(slot, grad, rule, ref)
+    return ref[...].reshape(-1)
 
 
 def scatter(out, at, x):
@@ -237,11 +271,11 @@ def buckets(hi, lo, n):
     return [jnp.where(hi < 0, -1, (tile + (x & (per_tile - 1))).astype(i32)) for x in (a, b)]
 
 
-def find(keys, seen, vecs, hi, lo, now, dim):
+def find(keys, seen, vecs, hi, lo, now, width):
     """-> (keys, seen, vecs, slot of each id). New ids get a slot; -1: padding, or both buckets are in use this step."""
     b1, b2 = buckets(hi, lo, seen.size // WAYS)
     seen, slot = probe(keys, seen, hi, lo, b1, b2, now)  # refreshes the hits first, so ids in use stay
-    return insert(keys, seen, vecs, slot, hi, lo, b1, b2, now, dim)
+    return insert(keys, seen, vecs, slot, hi, lo, b1, b2, now, width)
 
 
 def peek(keys, seen, hi, lo):
@@ -249,6 +283,12 @@ def peek(keys, seen, hi, lo):
     return probe(keys, seen, hi, lo, *buckets(hi, lo, seen.size // WAYS), 0, refresh=False)[1]
 
 
-def update(vecs, slot, bag, step, dim):
-    """vecs[slot[i]] += step[bag[i]] for every i, in any order."""
-    return add(vecs, *jax.lax.sort((slot, bag), num_keys=1), step, dim)
+def update(vecs, slot, bag, grad, rule, dim, width):
+    """One step for every row in slot; its gradient is the sum of its grad[bag[i]]. rule: learning rate, and for Adam b1, b2, eps."""
+    slot, bag = jax.lax.sort((slot, bag), num_keys=1)
+    if width == dim:  # SGD
+        return add(vecs, slot, bag, -rule[0] * grad, dim)
+    new = starts(slot) & (slot >= 0)  # Adam isn't linear: sum each row's gradient first
+    at = jnp.where(slot >= 0, jnp.cumsum(new, dtype=i32) - 1, -1)
+    total = add(jnp.zeros(len(slot) * dim), at, bag, grad, dim).reshape(-1, dim)
+    return adam(vecs, scatter(jnp.full(len(slot), -1, i32), jnp.where(new, at, -1), slot), total, rule, dim)

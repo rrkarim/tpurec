@@ -28,9 +28,20 @@ def _buckets(hi: Array, lo: Array, n: int) -> tuple[Array, Array]:
 find_buckets = pallas.jax_op("tpurec_tests::buckets", _buckets)
 
 
-def test_trains_like_a_dict_of_vectors():
-    rng, table = np.random.default_rng(0), HashEmbeddingBag(1 << 16, DIM, LR, torch.accelerator.current_accelerator())
-    vecs, B = {}, 300  # (feature, id) -> vector; samples per chip
+@pytest.mark.parametrize("optimizer", ["sgd", "adam"])
+def test_trains_like_pytorch(optimizer):
+    """Against nn.Embedding with a row for every (feature, id), trained by torch.optim.SGD or SparseAdam on the CPU."""
+    rng, B, rows = np.random.default_rng(0), 300, {}  # B: samples per chip
+    table = HashEmbeddingBag(1 << 16, DIM, LR, torch.accelerator.current_accelerator(), optimizer=optimizer)
+    none = 10_000  # padding: a row that stays zero
+    ref = torch.nn.Embedding(none + 1, DIM, sparse=True, _weight=torch.zeros(none + 1, DIM, dtype=torch.float64))
+    train = {"sgd": torch.optim.SGD, "adam": torch.optim.SparseAdam}[optimizer](ref.parameters(), lr=LR)
+
+    def want(f, ids):
+        at = torch.tensor([[rows.setdefault((f, i), len(rows)) if i >= 0 else none for i in bag] for bag in ids.tolist()])
+        real = (at < none)[..., None]
+        return (ref(at) * real).sum(1) / real.sum(1).clamp(min=1)
+
     mine = slice(CHIP * B, (CHIP + 1) * B)
     for step in range(5):
         ids = [rng.integers(0, 3000, (CHIPS * B, k)) * 1_000_003 for k in (1, 3, 8)]
@@ -38,33 +49,28 @@ def test_trains_like_a_dict_of_vectors():
         ids[2][rng.random(ids[2].shape) < 0.3] = 7   # a very popular id
         features = [torch.from_numpy(x[mine]) for x in ids]
         out = table(table.pack(features) if step % 2 else features)
-        grads = [rng.standard_normal((CHIPS * B, DIM)).astype(np.float32) for _ in ids]
-        steps = []
-        for f, (x, y, g) in enumerate(zip(ids, out, grads)):
-            y = y.detach().cpu().numpy()
-            for n, (bag, grad) in enumerate(zip(x, g)):
-                real = [i for i in bag if i >= 0]
-                want = sum((vecs.get((f, i), np.zeros(DIM)) for i in real), np.zeros(DIM)) / max(len(real), 1)
-                if n // B == CHIP:
-                    np.testing.assert_allclose(y[n % B], want, atol=1e-4)
-                steps += [((f, i), -LR * grad / len(real)) for i in real]
-        out.backward(torch.from_numpy(np.stack(grads)[:, mine]).to(out.device))
-        for key, step in steps:
-            vecs[key] = vecs.get(key, np.zeros(DIM)) + step
+        right = torch.stack([want(f, x) for f, x in enumerate(ids)])
+        np.testing.assert_allclose(out.detach().cpu(), right.detach()[:, mine], atol=2e-4)
+        grad = torch.from_numpy(rng.standard_normal(right.shape).astype(np.float32))
+        out.backward(grad[:, mine].to(out.device))
+        train.zero_grad()
+        right.backward(grad.double())
+        train.step()
     table.eval()
     unknown = torch.full((B, 1), 5)
-    got = table([features[0], unknown]).cpu().numpy()  # eval: reads the same vectors, adds nothing
-    np.testing.assert_allclose(got[0], [vecs.get((0, i), np.zeros(DIM)) for i in ids[0][mine, 0]], atol=1e-4)
+    got = table([features[0], unknown]).cpu()  # eval: reads the same vectors, adds nothing
+    np.testing.assert_allclose(got[0], want(0, ids[0]).detach()[mine], atol=2e-4)
     assert not got[1].any() and not table([features[0], unknown])[1].any()
 
 
 @pytest.mark.skipif(CHIPS > 1, reason="reads one chip's table directly")
 @pytest.mark.parametrize("slots, new_ids", [(1 << 16, 30_000), (1 << 12, 100_000), (1 << 10, 100_000)])
 def test_slots_and_lru_match_one_at_a_time(slots, new_ids):
-    rng, table = np.random.default_rng(slots), HashEmbeddingBag(slots, DIM, LR, torch.accelerator.current_accelerator())
+    rng, table = np.random.default_rng(slots), HashEmbeddingBag(slots, DIM, LR, torch.accelerator.current_accelerator(), optimizer="adam")
     keys, seen = np.full(slots, -1), np.full(slots, -1)
     for now in range(1, 6):
         ids = rng.integers(0, new_ids, 2048) * 1_000_003
+        table.vecs, old = torch.ones_like(table.vecs), keys.copy()
         table([torch.from_numpy(ids[:, None])])
         lo, hi = torch.from_numpy(ids).view(torch.int32).view(-1, 2).unbind(1)
         buckets = [b.cpu().numpy() for b in find_buckets(hi.contiguous().to("tpu"), lo.contiguous().to("tpu"), slots // 16)]
@@ -81,3 +87,5 @@ def test_slots_and_lru_match_one_at_a_time(slots, new_ids):
         got = table.keys.cpu().numpy().reshape(-1, 32)
         np.testing.assert_array_equal(((got[:, :16].astype(np.int64) << 32) | got[:, 16:].view(np.uint32)).reshape(-1), keys)
         np.testing.assert_array_equal(table.seen.cpu().numpy(), seen)
+        rows = table.vecs.cpu().numpy().reshape(slots, -1)  # a new id starts from zeros, Adam's averages too
+        np.testing.assert_array_equal(rows, np.repeat((keys == old)[:, None], rows.shape[1], 1))

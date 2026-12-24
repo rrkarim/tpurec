@@ -75,11 +75,13 @@ def main():
     p.add_argument("--batch", type=int, default=4096)
     p.add_argument("--steps", type=int, default=300)
     p.add_argument("--ids", type=float, default=1e5, help="distinct ids per feature")
+    p.add_argument("--adam", action="store_true", help="train the table with Adam instead of SGD")
     a = p.parse_args()
 
     chip, chips, device = start()
     torch.manual_seed(0)  # the same model on every chip
-    model = DLRM(HashEmbeddingBag(a.slots, a.dim, lr=0.05 * a.batch, device=device), device)
+    how = dict(lr=1e-2, optimizer="adam") if a.adam else dict(lr=0.05 * a.batch)
+    model = DLRM(HashEmbeddingBag(a.slots, a.dim, device=device, **how), device)
     adam = torch.optim.Adam(model.parameters(), lr=1e-3)       # the dense layers; the table updates itself
     torch.manual_seed(chip)  # different data
     t = time.perf_counter()

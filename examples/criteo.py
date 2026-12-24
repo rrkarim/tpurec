@@ -101,11 +101,14 @@ def main():
     p.add_argument("--slots", type=int, default=1 << 26)
     p.add_argument("--dim", type=int, default=16)
     p.add_argument("--batch", type=int, default=16384, help="per chip")
-    p.add_argument("--lr", type=float, default=0.003, help="of the table, per sample")
+    p.add_argument("--adam", action="store_true", help="train the table with Adam instead of SGD")
+    p.add_argument("--lr", type=float, help="of the table; default 0.001 for Adam, 0.003 per sample for SGD")
     p.add_argument("--part", type=float, default=1.0, help="train on this share of the 6 days, the latest")
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--modulo", action="store_true", help="the usual id %% rows instead of hash embeddings")
     a = p.parse_args()
+
+    a.lr = a.lr or (0.001 if a.adam else 0.003)
 
     chip, chips, device = start()
     if a.modulo and chips > 1:
@@ -117,7 +120,8 @@ def main():
     begin = int(end * (1 - a.part))
     torch.manual_seed(a.seed)
     kind = ModuloEmbeddingBag if a.modulo else tpurec.HashEmbeddingBag
-    model = DLRM(kind(a.slots, a.dim, a.lr * a.batch, device), device)
+    how = dict(lr=a.lr, optimizer="adam") if a.adam else dict(lr=a.lr * a.batch)
+    model = DLRM(kind(a.slots, a.dim, device=device, **how), device)
     adam, step = torch.optim.Adam(model.parameters(), lr=1e-3), 0
     if a.checkpoints and (last := tpurec.latest(a.checkpoints)):
         step = tpurec.load(last, model, adam)["step"]
@@ -148,7 +152,7 @@ def main():
     score, logloss = evaluate(model, data, end, len(data[0]), a.batch, device, chips)
     used = int(gather((model.table.seen >= 0).sum()[None], chips).sum())
     if chip == 0:
-        print(f"{kind.__name__}, {chips} chips, {a.slots:,} rows, lr {a.lr}, seed {a.seed}: "
+        print(f"{kind.__name__}, {chips} chips, {a.slots:,} rows, {'Adam' if a.adam else 'SGD'}, lr {a.lr}, seed {a.seed}: "
               f"test AUC {score:.5f}, logloss {logloss:.5f}, {speed:,.0f} samples/s, {used:,} rows used", flush=True)
 
 

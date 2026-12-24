@@ -10,8 +10,12 @@ from tpurec import HashEmbeddingBag
 
 table = HashEmbeddingBag(slots=1 << 26, dim=16, lr=0.05, device="tpu")
 user, items = table([user_ids, item_ids])   # int64 tensors [batch, ids per sample] -> [batch, 16] each
-loss(user, items).backward()                # also updates the table (SGD)
+loss(user, items).backward()                # also updates the table
 ```
+
+The table trains with SGD, or with Adam: `HashEmbeddingBag(..., lr=1e-3, optimizer="adam")`. It matches
+`torch.optim.SparseAdam`: only the ids of the batch change. Adam's two averages sit beside each vector, so a row takes
+three times the memory, and an id that is dropped takes them along.
 
 Loader threads can prepare ids ahead of time with `table.pack([user_ids, item_ids])`; pass the result to `table`.
 Use the TPU from one thread only: TorchTPU can merge ops of different threads into new programs, and compiling one
@@ -77,7 +81,7 @@ A 10.2 GB table (134M rows) saves to a bucket in 14.4 s, with the TPU stalled fo
 |---|---|---|
 | `find` | SparseCores | Hashes each id to two buckets of 16 slots, compares keys, inserts new ids |
 | `lookup` | SparseCores | Reads the rows and sums them per sample |
-| `update` | SparseCores | Adds the gradients of equal ids together and writes each row once |
+| `update` | SparseCores | Adds the gradients of equal ids together and updates each row, with SGD or Adam |
 
 With several chips, [`sharding.py`](tpurec/sharding.py) sends each different id once to the chip that owns it, picked by
 hash. That chip runs `find` and `lookup` and sends the vectors back. Gradients take the same way to `update`.
@@ -89,7 +93,7 @@ The idea follows Meta's [MPZCH](https://arxiv.org/abs/2602.17050).
 
 ## Limits
 
-TPU v6e, plain SGD for the table, ids below 2^56. The number of chips is a power of two, and a checkpoint loads on as many
+TPU v6e, SGD or Adam for the table, ids below 2^56. The number of chips is a power of two, and a checkpoint loads on as many
 chips as saved it.
 
 ## Test

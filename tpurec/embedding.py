@@ -12,20 +12,20 @@ from torch_tpu._internal import pallas
 from . import kernels, sharding
 
 
-def _find(keys: Array, seen: Array, vecs: Array, ids: Array, now: Array, dim: int) -> tuple[Array, Array, Array, Array]:
-    return tuple(kernels.find(keys, seen, vecs, ids[1::2], ids[::2], now, dim))  # ids: the low and high halves of each int64
+def _find(keys: Array, seen: Array, vecs: Array, ids: Array, now: Array, width: int) -> tuple[Array, Array, Array, Array]:
+    return tuple(kernels.find(keys, seen, vecs, ids[1::2], ids[::2], now, width))  # ids: the low and high halves of each int64
 
 
 def _peek(keys: Array, seen: Array, ids: Array) -> Array:
     return kernels.peek(keys, seen, ids[1::2], ids[::2])
 
 
-def _lookup(vecs: Array, slot: Array, dim: int) -> Array:
-    return kernels.lookup(vecs, slot, dim)
+def _lookup(vecs: Array, slot: Array, dim: int, width: int) -> Array:
+    return kernels.lookup(vecs, slot, dim, width)
 
 
-def _update(vecs: Array, slot: Array, bag: Array, step: Array, dim: int) -> Array:
-    return kernels.update(vecs, slot, bag, step, dim)
+def _update(vecs: Array, slot: Array, bag: Array, grad: Array, rule: Array, dim: int, width: int) -> Array:
+    return kernels.update(vecs, slot, bag, grad, rule, dim, width)
 
 
 # donated tensors are updated in place on the chip: use only the returned ones afterwards
@@ -52,23 +52,27 @@ class HashEmbeddingBag(nn.Module):
     """One table for all features. forward: a list of id tensors [batch, ids per sample] -> [features, batch, dim].
 
     ids: int64 on the host, 0 <= id < 2^56, -1 for padding. New ids are added as they come; when their two
-    buckets are full, the least recently used id is dropped. The table trains itself with SGD during backward().
+    buckets are full, the least recently used id is dropped. The table trains itself during backward(), with SGD or Adam.
+    Adam works like torch.optim.SparseAdam: only the ids of the batch change. It takes three times the memory.
     In eval mode nothing changes, and unknown ids read as zero. Save and load it with tpurec.save and tpurec.load.
 
     With torch.distributed the slots are spread over all chips, and every chip can use every id. Each chip passes its
-    own part of the batch, always the same shapes on all of them; the updates of all chips add up.
+    own part of the batch, always the same shapes on all of them; the gradients of all chips add up.
     """
 
-    def __init__(self, slots: int, dim: int, lr: float, device="tpu", mode="mean"):
+    def __init__(self, slots: int, dim: int, lr: float, device="tpu", mode="mean", optimizer="sgd", betas=(0.9, 0.999), eps=1e-8):
         super().__init__()
         self.dim, self.lr, self.mode, self.step, self.chips = dim, lr, mode, 0, chips()
+        if optimizer not in ("sgd", "adam"):
+            raise ValueError("optimizer: sgd or adam")
+        self.adam, self.width = (*betas, eps) if optimizer == "adam" else None, dim * (3 if optimizer == "adam" else 1)
         if slots & (slots - 1) or self.chips & (self.chips - 1) or dim % 8 or mode not in ("mean", "sum"):
             raise ValueError("slots and chips: powers of two; dim: a multiple of 8; mode: mean or sum")
         if (slots := slots // self.chips) < 1024:
             raise ValueError("slots: at least 1024 per chip")
         self.register_buffer("keys", torch.full((2 * slots,), -1, dtype=torch.int32, device=device), persistent=False)
         self.register_buffer("seen", torch.full((slots,), -1, dtype=torch.int32, device=device), persistent=False)
-        self.register_buffer("vecs", torch.zeros(slots * dim, device=device), persistent=False)
+        self.register_buffer("vecs", torch.zeros(slots * self.width, device=device), persistent=False)
 
     def pack(self, features: list[torch.Tensor]) -> Packed:
         """The host's share of forward. Loader threads can do it ahead of time: it doesn't touch the TPU."""
@@ -85,13 +89,13 @@ class HashEmbeddingBag(nn.Module):
         # non_blocking: a plain copy waits for everything queued on the TPU, not just for itself
         ids = ids.to(self.keys.device, non_blocking=True)
         runs = tuple((sum(n for n, _ in g), k) for k, g in groupby(shapes, lambda x: x[1]))  # one lookup per run of equal k
-        bag, back = _bags(runs, ids.device), None
+        bag, width, back = _bags(runs, ids.device), self.width, None
         if self.chips == 1:
             slot, vecs = self.slots(ids), self.vecs  # in this order: find donates the old vecs
         else:
-            vecs, slot, *back = self.fetch(ids, bag)
+            (vecs, slot, *back), width = self.fetch(ids, bag), self.dim  # vecs: only the batch's vectors
         parts = slot.split([n * k for n, k in runs])
-        sums = torch.cat([lookup(vecs, s.reshape(n, k), self.dim) for s, (n, k) in zip(parts, runs)])
+        sums = torch.cat([lookup(vecs, s.reshape(n, k), self.dim, width) for s, (n, k) in zip(parts, runs)])
         if self.training and torch.is_grad_enabled():
             sums = sums.detach().requires_grad_()
             sums.register_hook(lambda grad: self._train(slot, bag, grad, back))
@@ -106,15 +110,15 @@ class HashEmbeddingBag(nn.Module):
         """The slot of each id; in training, new ids get one."""
         if not self.training:
             return peek(self.keys, self.seen, ids)
-        self.keys, self.seen, self.vecs, slot = find(self.keys, self.seen, self.vecs, ids, self._now(), self.dim)
+        self.keys, self.seen, self.vecs, slot = find(self.keys, self.seen, self.vecs, ids, self._now(), self.width)
         return slot
 
     def fetch(self, ids, bag):
         """The batch's vectors, from all chips; which one each id has; and what push needs."""
         fetch, peek, _ = sharding.ops()
         if not self.training:
-            return peek(self.keys, self.seen, self.vecs, ids, bag, self.dim)
-        self.keys, self.seen, self.vecs, *out = fetch(self.keys, self.seen, self.vecs, ids, bag, self._now()[None], self.dim)
+            return peek(self.keys, self.seen, self.vecs, ids, bag, self.dim, self.width)
+        self.keys, self.seen, self.vecs, *out = fetch(self.keys, self.seen, self.vecs, ids, bag, self._now()[None], self.dim, self.width)
         return out
 
     def _now(self):
@@ -123,11 +127,12 @@ class HashEmbeddingBag(nn.Module):
 
     @torch.no_grad()
     def _train(self, slot, bag, grad, back):
-        step = -self.lr * grad
-        if back is None:
-            self.vecs = update(self.vecs, slot, bag, step, self.dim)
-        else:
-            self.vecs = sharding.ops()[2](self.vecs, *back, step, self.dim)
+        rule = (self.lr,)
+        if self.adam:
+            b1, b2, eps = self.adam
+            rule = self.lr * (1 - b2 ** self.step) ** 0.5 / (1 - b1 ** self.step), b1, b2, eps
+        step, at = (update, (slot, bag)) if back is None else (sharding.ops()[2], back)
+        self.vecs = step(self.vecs, *at, grad, _rule(rule, grad.device), self.dim, self.width)
 
 
 @functools.lru_cache(8)
@@ -135,6 +140,12 @@ def _bags(runs, device):
     """The bag each id belongs to."""
     rows = torch.arange(sum(n for n, _ in runs), dtype=torch.int32)
     return rows.repeat_interleave(torch.cat([torch.full((n,), k) for n, k in runs])).to(device)
+
+
+@functools.lru_cache(8)
+def _rule(values, device):
+    """The optimizer's numbers, on the TPU."""
+    return torch.tensor(values + (0.0,) * (kernels.L - len(values)), dtype=torch.float32).to(device, non_blocking=True)
 
 
 @functools.lru_cache(8)

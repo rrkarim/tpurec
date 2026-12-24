@@ -6,8 +6,8 @@ from torch import nn
 import tpurec
 
 
-def model(slots=1 << 12):
-    m = nn.ModuleDict({"table": tpurec.HashEmbeddingBag(slots, 8, 0.1, device="cpu"), "top": nn.Linear(8, 1)})
+def model(slots=1 << 12, optimizer="adam"):
+    m = nn.ModuleDict({"table": tpurec.HashEmbeddingBag(slots, 8, 0.1, device="cpu", optimizer=optimizer), "top": nn.Linear(8, 1)})
     return m, torch.optim.Adam(m.parameters())
 
 
@@ -28,7 +28,8 @@ def test_everything_comes_back(tmp_path):
     assert adam2.state_dict()["state"][0]["exp_avg"].equal(adam.state_dict()["state"][0]["exp_avg"])
 
 
-def test_wrong_size_is_refused(tmp_path):
+@pytest.mark.parametrize("other", [dict(slots=1 << 13), dict(optimizer="sgd")])
+def test_another_table_is_refused(tmp_path, other):
     tpurec.save(tmp_path, *model()).result()
     with pytest.raises(ValueError, match="the checkpoint has"):
-        tpurec.load(tmp_path, *model(1 << 13))
+        tpurec.load(tmp_path, *model(**other))
