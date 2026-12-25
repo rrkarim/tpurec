@@ -60,7 +60,21 @@ Tables go as raw 64 MB chunks, many at once, to a folder or a bucket. An unfinis
 `examples/criteo.py` trains a DLRM on the Criteo Kaggle logs (45.8M ads), tests on the last day, and resumes
 from its checkpoints. `--modulo` runs the same model with the usual `id % rows` for comparison.
 
-One pass on one v6e chip, dim 16, batch 16,384, table learning rate 0.003 (0.01 is unstable). The data has 29.6M different ids:
+One pass over the 6 training days, 67M rows, dim 16, input included. Learning rates were picked on the 6th day, not on the
+test day:
+
+| chips | ads per step | table | learning rate | test AUC | samples/s |
+|---|---|---|---|---|---|
+| 1 | 16,384 | SGD | 0.002 | 0.8049 (3 seeds) | 2.52M |
+| 1 | 16,384 | Adam | 0.003 | **0.8070** (3 seeds) | 2.14M |
+| 4 | 16,384 | SGD | 0.002 | 0.8052 | 4.02M |
+| 4 | 16,384 | Adam | 0.003 | 0.8071 | 4.08M |
+| 4 | 65,536 | SGD | 0.001 | 0.7993 (3 seeds) | 6.75M |
+| 4 | 65,536 | Adam | 0.008 | 0.8047 (3 seeds) | 5.92M |
+
+SGD breaks down when its learning rate is too high, and at 65,536 ads per step two of the three rates tried broke down.
+
+Against `id % rows`, one chip, SGD with learning rate 0.003. The data has 29.6M different ids:
 
 | rows | seed | tpurec AUC | `id % rows` AUC |
 |---|---|---|---|
@@ -71,7 +85,7 @@ One pass on one v6e chip, dim 16, batch 16,384, table learning rate 0.003 (0.01 
 
 With room for every id the two tie. With far too few rows, sharing a row beats dropping the least recently used id.
 
-Whole runs at 67M rows, input included, train at 2.5M samples/s (6.6 ms/step), against 3.6M for `id % rows` (4.6 ms/step).
+`id % rows` trains at 3.6M samples/s (4.6 ms/step), tpurec at 2.5M (6.6 ms/step).
 
 A 10.2 GB table (134M rows) saves to a bucket in 14.4 s, with the TPU stalled for 4.5 s, and loads in 11.3 s.
 
