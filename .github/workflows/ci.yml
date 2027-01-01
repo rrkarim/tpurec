@@ -8,4 +8,4 @@ jobs:
       - uses: astral-sh/setup-uv@v6
       - run: uv venv && uv pip install -e . pytest ruff --extra-index-url https://download.pytorch.org/whl/cpu --index-strategy unsafe-best-match
       - run: uv run --no-sync ruff check .
-      - run: uv run --no-sync pytest tests/test_compile.py tests/test_checkpoint.py  # the table tests need a TPU
+      - run: uv run --no-sync pytest --ignore tests/test_table.py  # these tests need a TPU

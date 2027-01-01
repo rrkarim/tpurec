@@ -16,13 +16,14 @@ def test_everything_comes_back(tmp_path):
     a["top"](torch.randn(4, 8)).sum().backward()
     adam.step()
     t = a["table"]
-    t.keys, t.seen, t.vecs, t.step = torch.randint(-1, 99, t.keys.shape, dtype=torch.int32), t.seen + 5, torch.randn(t.vecs.shape), 7
+    t.keys, t.last_used = torch.randint(-1, 99, t.keys.shape, dtype=torch.int32), t.last_used + 5
+    t.rows, t.step = torch.randn(t.rows.shape), 7
     assert tpurec.latest(tmp_path) is None
     for step in (9, 10):
         tpurec.save(tmp_path / str(step), a, adam, epoch=step).result()
     b, adam2 = model()
     assert tpurec.load(tpurec.latest(tmp_path), b, adam2) == {"epoch": 10}
-    for part in ("keys", "seen", "vecs"):
+    for part in ("keys", "last_used", "rows"):
         assert getattr(b["table"], part).equal(getattr(t, part))
     assert b["table"].step == 7 and b["top"].weight.equal(a["top"].weight)
     assert adam2.state_dict()["state"][0]["exp_avg"].equal(adam.state_dict()["state"][0]["exp_avg"])

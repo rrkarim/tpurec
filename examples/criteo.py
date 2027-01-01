@@ -24,12 +24,12 @@ import tpurec
 class ModuloEmbeddingBag(tpurec.HashEmbeddingBag):
     """The usual way, for comparison: row = hash(id) % rows, so different ids can share a row."""
 
-    def encode(self, ids):
+    def _encode(self, ids):
         mixed = (ids ^ (ids >> 32)) * 0x9E3779B97F4A7C1
-        return torch.where(ids < 0, -1, (mixed ^ (mixed >> 29)) % len(self.seen)).int()
+        return torch.where(ids < 0, -1, (mixed ^ (mixed >> 29)) % len(self.last_used)).int()
 
-    def slots(self, rows):
-        return rows
+    def _find(self, slots):
+        return slots
 
 
 def prepare(path):
@@ -150,7 +150,7 @@ def main():
     speed = (step - first - 20) * chips * a.batch / (time.perf_counter() - t)
     saved = saved and saved.result()
     score, logloss = evaluate(model, data, end, len(data[0]), a.batch, device, chips)
-    used = int(gather((model.table.seen >= 0).sum()[None], chips).sum())
+    used = int(gather((model.table.last_used >= 0).sum()[None], chips).sum())
     if chip == 0:
         print(f"{kind.__name__}, {chips} chips, {a.slots:,} rows, {'Adam' if a.adam else 'SGD'}, lr {a.lr}, seed {a.seed}: "
               f"test AUC {score:.5f}, logloss {logloss:.5f}, {speed:,.0f} samples/s, {used:,} rows used", flush=True)

@@ -22,7 +22,7 @@ CHIP, CHIPS = (dist.get_rank(), dist.get_world_size()) if dist.is_initialized() 
 
 
 def _buckets(hi: Array, lo: Array, n: int) -> tuple[Array, Array]:
-    return tuple(kernels.buckets(hi, lo, n))
+    return tuple(kernels.two_buckets(hi, lo, n))
 
 
 find_buckets = pallas.jax_op("tpurec_tests::buckets", _buckets)
@@ -70,7 +70,7 @@ def test_slots_and_lru_match_one_at_a_time(slots, new_ids):
     keys, seen = np.full(slots, -1), np.full(slots, -1)
     for now in range(1, 6):
         ids = rng.integers(0, new_ids, 2048) * 1_000_003
-        table.vecs, old = torch.ones_like(table.vecs), keys.copy()
+        table.rows, old = torch.ones_like(table.rows), keys.copy()
         table([torch.from_numpy(ids[:, None])])
         lo, hi = torch.from_numpy(ids).view(torch.int32).view(-1, 2).unbind(1)
         buckets = [b.cpu().numpy() for b in find_buckets(hi.contiguous().to("tpu"), lo.contiguous().to("tpu"), slots // 16)]
@@ -86,6 +86,6 @@ def test_slots_and_lru_match_one_at_a_time(slots, new_ids):
                 keys[s], seen[s] = x, now
         got = table.keys.cpu().numpy().reshape(-1, 32)
         np.testing.assert_array_equal(((got[:, :16].astype(np.int64) << 32) | got[:, 16:].view(np.uint32)).reshape(-1), keys)
-        np.testing.assert_array_equal(table.seen.cpu().numpy(), seen)
-        rows = table.vecs.cpu().numpy().reshape(slots, -1)  # a new id starts from zeros, Adam's averages too
+        np.testing.assert_array_equal(table.last_used.cpu().numpy(), seen)
+        rows = table.rows.cpu().numpy().reshape(slots, -1)  # a new id starts from zeros, Adam's averages too
         np.testing.assert_array_equal(rows, np.repeat((keys == old)[:, None], rows.shape[1], 1))

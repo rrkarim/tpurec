@@ -46,13 +46,13 @@ def test_update(tpu, width):
 @sgd_and_adam
 def test_sharded(width):
     mesh = jax.sharding.Mesh(np.array(topologies.get_topology_desc(topology_name="v6e:2x2", platform="tpu").devices), ("chip",))
-    sharding_ = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec("chip"))
-    part = lambda dtype, n, *shape: jax.ShapeDtypeStruct((4 * n, *shape), dtype, sharding=sharding_)  # noqa: E731
-    keys, seen, vecs, batch = part(i32, 2 * SLOTS), part(i32, SLOTS), part(f32, SLOTS * width), part(i32, IDS)
-    sent = part(i32, 4 * sharding.room(IDS, 4))
-    for fn, args, donated in ((sharding.fetch, (keys, seen, vecs, part(i32, 2 * IDS), batch, part(i32, 1)), (0, 1, 2)),
-                              (sharding.peek, (keys, seen, vecs, part(i32, 2 * IDS), batch), ()),
-                              (sharding.push, (vecs, sent, batch, batch, part(f32, IDS, DIM), part(f32, 8)), (0,))):
-        run = sharding.over(mesh, fn)
+    per_chip = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec("chip"))
+    part = lambda dtype, n, *shape: jax.ShapeDtypeStruct((4 * n, *shape), dtype, sharding=per_chip)  # noqa: E731
+    keys, last_used, rows, batch = part(i32, 2 * SLOTS), part(i32, SLOTS), part(f32, SLOTS * width), part(i32, IDS)
+    sent = part(i32, 4 * sharding.capacity(IDS, 4))
+    for fn, args, donated in ((sharding.fetch, (keys, last_used, rows, part(i32, 2 * IDS), batch, part(i32, 1)), (0, 1, 2)),
+                              (sharding.peek, (keys, last_used, rows, part(i32, 2 * IDS), batch), ()),
+                              (sharding.push, (rows, sent, batch, batch, part(f32, IDS, DIM), part(f32, 8)), (0,))):
+        run = sharding.on_every_chip(mesh, fn)
         used = jax.jit(lambda *a, run=run: run(*a, DIM, width), donate_argnums=donated).lower(*args).compile().memory_analysis()
         assert used.temp_size_in_bytes < 16e6
